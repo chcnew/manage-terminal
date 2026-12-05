@@ -111,6 +111,7 @@ impl vt100::Callbacks for TerminalReplies {
 
 pub struct Session {
     pub name: &'static str,
+    pub label: Option<String>,
     pub ready: bool,
     pub remember: bool,
     shared: Arc<Shared>,
@@ -147,6 +148,7 @@ impl Session {
             })?;
         Ok(Self {
             name,
+            label: None,
             ready: false,
             remember,
             shared,

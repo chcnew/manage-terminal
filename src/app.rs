@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -24,6 +24,7 @@ use crate::{
 };
 
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+const DOUBLE_ESCAPE_INTERVAL: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -33,6 +34,7 @@ pub enum Focus {
 
 pub enum Modal {
     Path(PathInput),
+    Rename(PathInput),
     Quit(QuitAction),
     Session(SessionAction),
 }
@@ -67,14 +69,30 @@ impl SessionAction {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum Row {
+    Directory(PathBuf),
+    Terminal(PathBuf, usize),
+}
+
+impl Row {
+    pub fn path(&self) -> &PathBuf {
+        match self {
+            Self::Directory(path) | Self::Terminal(path, _) => path,
+        }
+    }
+}
+
 pub struct App {
     store: History,
     last_directory_click: Option<(PathBuf, u16, Instant)>,
+    pending_shell_escape: Option<Instant>,
     pub sidebar_hidden: bool,
     pub history: Vec<PathBuf>,
-    pub sessions: BTreeMap<PathBuf, Session>,
-    pub selected: Option<PathBuf>,
-    pub current: Option<PathBuf>,
+    pub sessions: BTreeMap<PathBuf, Vec<Session>>,
+    pub expanded: BTreeSet<PathBuf>,
+    pub selected: Option<Row>,
+    pub current: Option<(PathBuf, usize)>,
     pub focus: Focus,
     pub modal: Option<Modal>,
     pub status: Option<String>,
@@ -90,10 +108,12 @@ impl App {
         Self {
             store,
             last_directory_click: None,
+            pending_shell_escape: None,
             sidebar_hidden: false,
-            selected: history.first().cloned(),
+            selected: history.first().cloned().map(Row::Directory),
             history,
             sessions: BTreeMap::new(),
+            expanded: BTreeSet::new(),
             current: None,
             focus: Focus::History,
             modal: None,
@@ -101,21 +121,28 @@ impl App {
         }
     }
 
-    pub fn rows(&self) -> Vec<&PathBuf> {
-        self.history
+    pub fn rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for path in self
+            .history
             .iter()
-            .chain(
-                self.sessions
-                    .keys()
-                    .filter(|path| !self.history.contains(path)),
-            )
-            .collect()
+            .chain(self.sessions.keys().filter(|path| !self.history.contains(path)))
+        {
+            rows.push(Row::Directory(path.clone()));
+            if self.expanded.contains(path)
+                && let Some(sessions) = self.sessions.get(path)
+            {
+                for index in 0..sessions.len() {
+                    rows.push(Row::Terminal(path.clone(), index));
+                }
+            }
+        }
+        rows
     }
 
     pub fn active(&self) -> Option<&Session> {
-        self.current
-            .as_ref()
-            .and_then(|path| self.sessions.get(path))
+        let (path, index) = self.current.as_ref()?;
+        self.sessions.get(path)?.get(*index)
     }
 
     pub fn layout(&self, area: Rect) -> ui::Layout {
@@ -134,6 +161,7 @@ impl App {
     pub fn running_session_count(&self) -> usize {
         self.sessions
             .values()
+            .flatten()
             .filter(|session| !session.closing())
             .count()
     }
@@ -164,9 +192,17 @@ impl App {
         let mut list = ListState::default();
         let mut tooltip: Option<ui::PathTooltip> = None;
         let mut tooltip_shown = false;
+        let mut escape_held = false;
         loop {
             if self.update_sessions() {
                 tooltip = None;
+                redraw = true;
+            }
+            if self
+                .pending_shell_escape
+                .is_some_and(|at| at.elapsed() >= DOUBLE_ESCAPE_INTERVAL)
+            {
+                self.flush_shell_escape();
                 redraw = true;
             }
             let visible_tooltip = tooltip.as_ref().filter(|tip| tip.ready());
@@ -186,7 +222,21 @@ impl App {
             if !event::poll(Duration::from_millis(25))? {
                 continue;
             }
-            match event::read()? {
+            let input = event::read()?;
+            // Windows reports auto-repeat as Press, so track Escape until key-up.
+            if let Event::Key(key) = input
+                && key.code == KeyCode::Esc
+            {
+                if key.kind == KeyEventKind::Release {
+                    escape_held = false;
+                } else if key.modifiers.is_empty() {
+                    if key.kind == KeyEventKind::Repeat || (cfg!(windows) && escape_held) {
+                        continue;
+                    }
+                    escape_held = true;
+                }
+            }
+            match input {
                 Event::Key(key)
                     if key.code == KeyCode::F(7)
                         && key.modifiers == KeyModifiers::CONTROL
@@ -194,6 +244,7 @@ impl App {
                 {
                     if key.kind == KeyEventKind::Press {
                         self.last_directory_click = None;
+                        self.flush_shell_escape();
                         match mouse_capture.toggle() {
                             Ok(()) if mouse_capture.paused => {}
                             Ok(()) => {
@@ -206,6 +257,11 @@ impl App {
                         }
                     }
                 }
+                Event::FocusLost => {
+                    escape_held = false;
+                    self.last_directory_click = None;
+                    self.flush_shell_escape();
+                }
                 _ if mouse_capture.paused => continue,
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     if self.key(key, area) {
@@ -214,6 +270,7 @@ impl App {
                 }
                 Event::Paste(text) => {
                     self.last_directory_click = None;
+                    self.flush_shell_escape();
                     self.paste(text);
                 }
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => {
@@ -260,16 +317,19 @@ impl App {
                     if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                         && mouse.modifiers.is_empty() =>
                 {
+                    self.flush_shell_escape();
                     if self.click(mouse, area, &list) {
                         return Ok(());
                     }
                 }
-                Event::Resize(..)
-                | Event::FocusLost
-                | Event::Mouse(MouseEvent {
+                Event::Resize(..) => self.last_directory_click = None,
+                Event::Mouse(MouseEvent {
                     kind: MouseEventKind::Down(_) | MouseEventKind::Drag(_),
                     ..
-                }) => self.last_directory_click = None,
+                }) => {
+                    self.last_directory_click = None;
+                    self.flush_shell_escape();
+                }
                 _ => continue,
             }
             tooltip = None;
@@ -307,27 +367,43 @@ impl App {
             return false;
         }
         let layout = self.layout(area);
-        if let Some((pane, session)) = layout.shell.zip(self.active())
-            && ui::shell_close_button(pane, session.name)
+        if let Some((pane, _)) = layout.shell.zip(self.active())
+            && ui::shell_close_button(pane, &ui::shell_title(self))
                 .is_some_and(|button| button.contains(position))
         {
-            self.modal = Some(Modal::Session(SessionAction::Minimize));
+            self.open_session_actions();
             return false;
         }
 
         let Some(body) = layout.history.map(ui::pane_body) else {
             return false;
         };
-        let Some(path) = ui::history_hit(self, body, list, position).cloned() else {
+        let Some(row) = ui::history_hit(self, body, list, position) else {
             return false;
         };
         let now = Instant::now();
+        let path = match row {
+            Row::Terminal(path, index) => {
+                self.activate(path, index);
+                return false;
+            }
+            Row::Directory(path) => path,
+        };
         let double_click = previous.is_some_and(|(last_path, row, at)| {
             last_path == path && row == mouse.row && now.duration_since(at) <= DOUBLE_CLICK_INTERVAL
         });
-        self.selected = Some(path.clone());
+        // Only the +/- cell toggles expansion; the rest of the row selects.
+        let toggle = position.x == body.x + 2
+            && self
+                .sessions
+                .get(&path)
+                .is_some_and(|sessions| !sessions.is_empty());
+        self.selected = Some(Row::Directory(path.clone()));
         self.focus = Focus::History;
-        if double_click {
+        if toggle {
+            self.toggle_expanded(&path);
+            self.status = None;
+        } else if double_click {
             self.open_history_path(&path, area);
         } else {
             self.status = None;
@@ -350,14 +426,16 @@ impl App {
                 if let Some(session) = self.active() {
                     session.close();
                 }
+                // Keep `current` on the closing session so the Ended event can
+                // switch to a sibling terminal (or clear it when none remain).
+                return;
             }
             SessionAction::Minimize => {}
         }
-        self.selected = self.current.take();
+        self.selected = self.current.take().map(|(path, _)| Row::Directory(path));
         self.focus = Focus::History;
         self.sidebar_hidden = false;
-        self.status =
-            (action == SessionAction::Minimize).then(|| "会话已最小化，按 Enter 恢复".into());
+        self.status = Some("会话已最小化，按 Enter 恢复".into());
     }
 
     fn resize(&self, area: Rect) {
@@ -371,18 +449,18 @@ impl App {
     }
 
     fn update_sessions(&mut self) -> bool {
-        let events: Vec<_> = self
-            .sessions
-            .iter()
-            .filter_map(|(path, session)| session.event().map(|event| (path.clone(), event)))
-            .collect();
-        let changed = !events.is_empty();
-        for (path, event) in events {
+        let mut changed = false;
+        // Re-scan after every event so slot indices stay valid when sessions end.
+        while let Some((path, index, event)) = self.next_session_event() {
+            changed = true;
             match event {
                 session::Event::Ready => {
-                    let session = self.sessions.get_mut(&path).unwrap();
-                    session.ready = true;
-                    if session.remember {
+                    let remember = {
+                        let session = &mut self.sessions.get_mut(&path).unwrap()[index];
+                        session.ready = true;
+                        session.remember
+                    };
+                    if remember {
                         self.update_history(&path, true);
                     }
                 }
@@ -390,23 +468,62 @@ impl App {
                     let selected_index = self
                         .rows()
                         .iter()
-                        .position(|row| *row == &path)
+                        .position(|row| row.path() == &path)
                         .unwrap_or(0);
-                    if let Some(session) = self.sessions.remove(&path) {
-                        session.join();
+                    let was_current = self
+                        .current
+                        .as_ref()
+                        .is_some_and(|(current, slot)| current == &path && *slot == index);
+                    let remaining = {
+                        let sessions = self.sessions.get_mut(&path).unwrap();
+                        sessions.remove(index).join();
+                        sessions.len()
+                    };
+                    if remaining == 0 {
+                        self.sessions.remove(&path);
+                        self.expanded.remove(&path);
                     }
-                    if self.current.as_ref() == Some(&path) {
-                        self.current = None;
-                        self.focus = Focus::History;
-                        self.sidebar_hidden = false;
-                        if matches!(self.modal, Some(Modal::Session(_))) {
+                    let fix_selected = match &mut self.selected {
+                        Some(Row::Terminal(selected, slot)) if selected == &path => {
+                            if remaining == 0 || *slot == index {
+                                Some(Row::Directory(path.clone()))
+                            } else {
+                                if *slot > index {
+                                    *slot -= 1;
+                                }
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(row) = fix_selected {
+                        self.selected = Some(row);
+                    }
+                    if was_current {
+                        self.pending_shell_escape = None;
+                        if remaining == 0 {
+                            self.current = None;
+                            self.focus = Focus::History;
+                            self.sidebar_hidden = false;
+                        } else {
+                            self.current = Some((path.clone(), index.min(remaining - 1)));
+                        }
+                        if matches!(self.modal, Some(Modal::Session(_) | Modal::Rename(_))) {
                             self.modal = None;
                         }
                         if let Ok(code) = &result {
                             self.status = Some(format!("PowerShell 已退出 ({})", code.exit_code()));
                         }
+                    } else if let Some((current, slot)) = &mut self.current
+                        && current == &path
+                        && *slot > index
+                    {
+                        *slot -= 1;
                     }
-                    if self.selected.as_ref() == Some(&path) && !self.history.contains(&path) {
+                    if remaining == 0
+                        && self.selected.as_ref().is_some_and(|row| row.path() == &path)
+                        && !self.history.contains(&path)
+                    {
                         self.select_index(selected_index);
                     }
                     if let Err(error) = result {
@@ -416,6 +533,14 @@ impl App {
             }
         }
         changed
+    }
+
+    fn next_session_event(&self) -> Option<(PathBuf, usize, session::Event)> {
+        self.sessions.iter().find_map(|(path, sessions)| {
+            sessions.iter().enumerate().find_map(|(index, session)| {
+                session.event().map(|event| (path.clone(), index, event))
+            })
+        })
     }
 
     fn update_history(&mut self, path: &Path, remember: bool) -> bool {
@@ -432,6 +557,17 @@ impl App {
     }
 
     fn open(&mut self, path: &Path, area: Rect, explicit: bool) -> Result<()> {
+        self.open_session(path, area, explicit, false)
+    }
+
+    fn open_new_session(&mut self, path: &Path, area: Rect) {
+        self.status = None;
+        if let Err(error) = self.open_session(path, area, false, true) {
+            self.status = Some(format!("{error:#}"));
+        }
+    }
+
+    fn open_session(&mut self, path: &Path, area: Rect, explicit: bool, new: bool) -> Result<()> {
         let path = if !explicit && self.sessions.contains_key(path) {
             path.to_owned()
         } else {
@@ -442,32 +578,129 @@ impl App {
             .shell
             .unwrap_or_default();
         let body = ui::pane_body(pane);
-        if let Some(session) = self.sessions.get_mut(&path) {
-            anyhow::ensure!(!session.closing(), "PowerShell 正在关闭，请稍后再打开");
+        let reuse = if new {
+            None
+        } else {
+            self.sessions
+                .get(&path)
+                .and_then(|sessions| sessions.iter().rposition(|session| !session.closing()))
+        };
+        let index = if let Some(index) = reuse {
+            let session = &mut self.sessions.get_mut(&path).unwrap()[index];
             session.resize(body);
             session.remember |= remember;
             if remember && session.ready {
                 self.update_history(&path, true);
             }
+            index
         } else {
+            anyhow::ensure!(
+                new || self.sessions.get(&path).is_none_or(Vec::is_empty),
+                "PowerShell 正在关闭，请稍后再打开"
+            );
             let session = Session::start(&path, body, true)?;
-            self.sessions.insert(path.clone(), session);
-        }
-        self.selected = Some(path.clone());
-        self.current = Some(path);
+            let sessions = self.sessions.entry(path.clone()).or_default();
+            sessions.push(session);
+            if sessions.len() > 1 {
+                self.expanded.insert(path.clone());
+            }
+            sessions.len() - 1
+        };
+        self.selected = Some(Row::Directory(path.clone()));
+        self.current = Some((path, index));
         self.focus = Focus::Shell;
         Ok(())
     }
 
+    fn activate(&mut self, path: PathBuf, index: usize) {
+        if self
+            .sessions
+            .get(&path)
+            .and_then(|sessions| sessions.get(index))
+            .is_some_and(|session| !session.closing())
+        {
+            self.current = Some((path.clone(), index));
+            self.selected = Some(Row::Terminal(path, index));
+            self.focus = Focus::Shell;
+            self.status = None;
+        } else {
+            self.status = Some("PowerShell 正在关闭，请稍后再打开".into());
+        }
+    }
+
+    fn toggle_expanded(&mut self, path: &Path) {
+        if !self.expanded.remove(path) {
+            self.expanded.insert(path.to_owned());
+        }
+    }
+
+    fn rename_terminal(&mut self, path: PathBuf, index: usize) {
+        let Some(session) = self
+            .sessions
+            .get(&path)
+            .and_then(|sessions| sessions.get(index))
+        else {
+            return;
+        };
+        if session.closing() {
+            self.status = Some("PowerShell 正在关闭，请稍后再打开".into());
+            return;
+        }
+        let name = session
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("终端 {}", index + 1));
+        let mut field = PathInput::default();
+        field.insert(&name);
+        self.current = Some((path, index));
+        self.modal = Some(Modal::Rename(field));
+    }
+
+    fn request_close_terminal(&mut self, path: PathBuf, index: usize) {
+        if self
+            .sessions
+            .get(&path)
+            .and_then(|sessions| sessions.get(index))
+            .is_some_and(|session| !session.closing())
+        {
+            self.current = Some((path, index));
+            self.open_session_actions();
+        }
+    }
+
+    fn open_session_actions(&mut self) {
+        if self.active().is_some_and(|session| !session.closing()) {
+            self.modal = Some(Modal::Session(SessionAction::Minimize));
+        }
+    }
+
     fn select_index(&mut self, index: usize) {
         let rows = self.rows();
-        self.selected = rows
-            .get(index.min(rows.len().saturating_sub(1)))
-            .map(|row| (*row).clone());
+        self.selected = rows.get(index.min(rows.len().saturating_sub(1))).cloned();
     }
 
     fn key(&mut self, key: KeyEvent, area: Rect) -> bool {
         self.last_directory_click = None;
+        if key.code == KeyCode::Esc
+            && key.modifiers.is_empty()
+            && self.modal.is_none()
+            && self.focus == Focus::Shell
+            && self.active().is_some_and(|session| !session.closing())
+        {
+            let now = Instant::now();
+            if self
+                .pending_shell_escape
+                .is_some_and(|at| now.duration_since(at) < DOUBLE_ESCAPE_INTERVAL)
+            {
+                self.pending_shell_escape = None;
+                self.open_session_actions();
+            } else {
+                self.flush_shell_escape();
+                self.pending_shell_escape = Some(now);
+            }
+            return false;
+        }
+        self.flush_shell_escape();
         if let Some(modal) = self.modal.take() {
             match (modal, key.code) {
                 (_, KeyCode::Esc) => {}
@@ -484,6 +717,21 @@ impl App {
                 (Modal::Path(mut field), _) => {
                     field.edit(key);
                     self.modal = Some(Modal::Path(field));
+                }
+                (Modal::Rename(field), KeyCode::Enter) if key.kind == KeyEventKind::Press => {
+                    let name = field.text.trim();
+                    if let Some((path, index)) = &self.current
+                        && let Some(session) = self
+                            .sessions
+                            .get_mut(path)
+                            .and_then(|sessions| sessions.get_mut(*index))
+                    {
+                        session.label = (!name.is_empty()).then(|| name.to_owned());
+                    }
+                }
+                (Modal::Rename(mut field), _) => {
+                    field.edit(key);
+                    self.modal = Some(Modal::Rename(field));
                 }
                 (Modal::Session(action), KeyCode::Enter) if key.kind == KeyEventKind::Press => {
                     self.apply_session_action(action);
@@ -528,6 +776,34 @@ impl App {
             }
             return false;
         }
+        if key.code == KeyCode::F(2) && key.modifiers.is_empty() {
+            if key.kind == KeyEventKind::Press {
+                let target = match self.focus {
+                    Focus::Shell => self.current.clone(),
+                    Focus::History => match self.selected.clone() {
+                        Some(Row::Terminal(path, index)) => Some((path, index)),
+                        _ => None,
+                    },
+                };
+                if let Some((path, index)) = target {
+                    self.rename_terminal(path, index);
+                }
+            }
+            return false;
+        }
+        if key.kind == KeyEventKind::Press
+            && matches!(key.code, KeyCode::Char('t' | 'T'))
+            && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        {
+            let path = match self.focus {
+                Focus::History => self.selected.as_ref().map(|row| row.path().clone()),
+                Focus::Shell => self.current.as_ref().map(|(path, _)| path.clone()),
+            };
+            if let Some(path) = path {
+                self.open_new_session(&path, area);
+            }
+            return false;
+        }
         if self.focus == Focus::Shell {
             self.shell_key(key);
             return false;
@@ -536,7 +812,7 @@ impl App {
         let rows = self.rows();
         let index = rows
             .iter()
-            .position(|row| Some(*row) == self.selected.as_ref())
+            .position(|row| Some(row) == self.selected.as_ref())
             .unwrap_or(0);
         match key.code {
             KeyCode::Up => self.select_index(index.saturating_sub(1)),
@@ -544,40 +820,90 @@ impl App {
             KeyCode::Home => self.select_index(0),
             KeyCode::End => self.select_index(rows.len().saturating_sub(1)),
             _ if key.kind != KeyEventKind::Press => {}
-            KeyCode::Enter => {
-                if let Some(path) = self.selected.clone() {
-                    self.open_history_path(&path, area);
+            KeyCode::Enter => match self.selected.clone() {
+                Some(Row::Directory(path)) => self.open_history_path(&path, area),
+                Some(Row::Terminal(path, index)) => self.activate(path, index),
+                None => {}
+            },
+            KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                if let Some(Row::Directory(path)) = self.selected.clone()
+                    && self
+                        .sessions
+                        .get(&path)
+                        .is_some_and(|sessions| !sessions.is_empty())
+                {
+                    self.toggle_expanded(&path);
                 }
             }
-            KeyCode::Delete => {
-                if let Some(path) = self
-                    .selected
-                    .clone()
-                    .filter(|path| self.history.contains(path))
+            KeyCode::Right => {
+                if let Some(Row::Directory(path)) = self.selected.clone()
+                    && self
+                        .sessions
+                        .get(&path)
+                        .is_some_and(|sessions| !sessions.is_empty())
                 {
+                    if self.expanded.contains(&path) {
+                        self.selected = Some(Row::Terminal(path, 0));
+                    } else {
+                        self.expanded.insert(path);
+                    }
+                }
+            }
+            KeyCode::Left => match self.selected.clone() {
+                Some(Row::Terminal(path, _)) => {
+                    self.selected = Some(Row::Directory(path));
+                }
+                Some(Row::Directory(path)) => {
+                    self.expanded.remove(&path);
+                }
+                None => {}
+            },
+            KeyCode::Delete => match self.selected.clone() {
+                Some(Row::Directory(path)) if self.history.contains(&path) => {
                     self.status = None;
                     if self.update_history(&path, false) {
-                        if let Some(session) = self.sessions.get_mut(&path) {
-                            session.remember = false;
+                        if let Some(sessions) = self.sessions.get_mut(&path) {
+                            for session in sessions {
+                                session.remember = false;
+                            }
                         } else {
                             self.select_index(index);
                         }
                         self.status = Some("已删除目录历史".into());
                     }
                 }
-            }
+                Some(Row::Terminal(path, index)) => self.request_close_terminal(path, index),
+                _ => {}
+            },
             KeyCode::Char('a') if key.modifiers.is_empty() => {
                 self.modal = Some(Modal::Path(PathInput::default()))
             }
-            KeyCode::Char('x') if key.modifiers.is_empty() && self.active().is_some() => {
-                self.modal = Some(Modal::Session(SessionAction::Minimize));
+            KeyCode::Char('n') if key.modifiers.is_empty() => {
+                if let Some(row) = self.selected.clone() {
+                    self.open_new_session(row.path(), area);
+                }
             }
+            KeyCode::Char('r') if key.modifiers.is_empty() => {
+                if let Some(Row::Terminal(path, index)) = self.selected.clone() {
+                    self.rename_terminal(path, index);
+                }
+            }
+            KeyCode::Char('x') if key.modifiers.is_empty() => match self.selected.clone() {
+                Some(Row::Terminal(path, index)) => self.request_close_terminal(path, index),
+                _ => self.open_session_actions(),
+            },
             KeyCode::Char('q') if key.modifiers.is_empty() => {
                 return self.request_quit();
             }
             _ => {}
         }
         false
+    }
+
+    fn flush_shell_escape(&mut self) {
+        if self.pending_shell_escape.take().is_some() {
+            self.shell_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
     }
 
     fn shell_key(&mut self, key: KeyEvent) {
@@ -597,7 +923,7 @@ impl App {
     }
 
     fn paste(&mut self, text: String) {
-        if let Some(Modal::Path(field)) = &mut self.modal {
+        if let Some(Modal::Path(field) | Modal::Rename(field)) = &mut self.modal {
             field.insert(&text);
         } else if self.modal.is_none()
             && self.focus == Focus::Shell
@@ -618,10 +944,10 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        for session in self.sessions.values() {
+        for session in self.sessions.values().flatten() {
             session.close();
         }
-        for session in std::mem::take(&mut self.sessions).into_values() {
+        for session in std::mem::take(&mut self.sessions).into_values().flatten() {
             session.join();
         }
     }

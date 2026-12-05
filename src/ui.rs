@@ -1,5 +1,5 @@
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -14,7 +14,8 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Focus, Modal, QuitAction, SessionAction};
+use crate::app::{App, Focus, Modal, QuitAction, Row, SessionAction};
+use crate::session::Session;
 
 const ACCENT: Color = Color::LightCyan;
 const SECONDARY: Color = Color::Gray;
@@ -104,18 +105,43 @@ pub fn shell_close_button(pane: Rect, title: &str) -> Option<Rect> {
     Some(Rect::new(pane.x + column, pane.y, 3, 1))
 }
 
-pub fn history_hit<'a>(
-    app: &'a App,
+pub fn terminal_name(session: &Session, index: usize) -> String {
+    session
+        .label
+        .clone()
+        .unwrap_or_else(|| format!("终端 {}", index + 1))
+}
+
+pub fn shell_title(app: &App) -> String {
+    let Some(session) = app.active() else {
+        return "PowerShell".into();
+    };
+    let name = session
+        .label
+        .clone()
+        .unwrap_or_else(|| session.name.to_owned());
+    if let Some((path, index)) = &app.current
+        && let Some(sessions) = app.sessions.get(path)
+        && sessions.len() > 1
+    {
+        format!("{name} {}/{}", index + 1, sessions.len())
+    } else {
+        name
+    }
+}
+
+pub fn history_hit(
+    app: &App,
     body: Rect,
     state: &ListState,
     position: Position,
-) -> Option<&'a PathBuf> {
+) -> Option<Row> {
     if !body.contains(position) {
         return None;
     }
     app.rows()
         .get(state.offset() + usize::from(position.y - body.y))
-        .copied()
+        .cloned()
 }
 
 pub struct PathTooltip {
@@ -135,9 +161,13 @@ impl PathTooltip {
         position: Position,
     ) -> Option<Self> {
         let body = pane_body(history);
-        let path = history_hit(app, body, list, position)?;
+        let Row::Directory(path) = history_hit(app, body, list, position)? else {
+            return None;
+        };
         let text = display_text(&path.to_string_lossy());
-        if text.width() <= history_path_width(body, history_suffix(app, path)) || area.height < 6 {
+        if text.width() <= history_path_width(body, &history_suffix(app, &path))
+            || area.height < 6
+        {
             return None;
         }
 
@@ -224,25 +254,28 @@ fn wrap_path(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn history_suffix(app: &App, path: &Path) -> &'static str {
+fn history_suffix(app: &App, path: &Path) -> String {
     let live = app.sessions.get(path);
-    if live.is_some_and(|session| session.closing()) {
-        " 关闭中"
+    let count = live.map_or(0, Vec::len);
+    if count > 0 && live.is_some_and(|sessions| sessions.iter().all(Session::closing)) {
+        " 关闭中".into()
     } else if !app.history.iter().any(|entry| entry == path) {
-        if live.is_some_and(|session| session.ready) {
-            " 仅本次"
+        if live.is_some_and(|sessions| sessions.iter().any(|session| session.ready)) {
+            " 仅本次".into()
         } else {
-            " 启动中"
+            " 启动中".into()
         }
-    } else if live.is_some() {
-        " 运行中"
+    } else if count > 1 {
+        format!(" 运行中×{count}")
+    } else if count == 1 {
+        " 运行中".into()
     } else {
-        ""
+        String::new()
     }
 }
 
 fn history_path_width(body: Rect, suffix: &str) -> usize {
-    // The selection marker and the active-session marker each occupy two cells.
+    // The selection marker and the expand/collapse control each occupy two cells.
     usize::from(body.width).saturating_sub(4 + suffix.width())
 }
 
@@ -264,18 +297,59 @@ pub fn draw(
         } else {
             let selected = rows
                 .iter()
-                .position(|path| Some(*path) == app.selected.as_ref());
+                .position(|row| Some(row) == app.selected.as_ref());
             list_state.select(selected);
-            let items = rows.into_iter().map(|path| {
-                let active = Some(path) == app.current.as_ref();
-                let suffix = history_suffix(app, path);
-                let prefix = if active { "* " } else { "  " };
-                let width = history_path_width(inner, suffix);
-                ListItem::new(Line::from(vec![
-                    Span::styled(prefix, Style::default().fg(ACCENT)),
-                    Span::raw(fit(&path.to_string_lossy(), width)),
-                    Span::styled(suffix, Style::default().fg(SECONDARY)),
-                ]))
+            let items = rows.into_iter().map(|row| match row {
+                Row::Directory(path) => {
+                    let disclosure = match app.sessions.get(&path) {
+                        Some(sessions) if !sessions.is_empty() => {
+                            if app.expanded.contains(&path) {
+                                "- "
+                            } else {
+                                "+ "
+                            }
+                        }
+                        _ => "  ",
+                    };
+                    let active = app
+                        .current
+                        .as_ref()
+                        .is_some_and(|(current, _)| current == &path);
+                    let suffix = history_suffix(app, &path);
+                    let width = history_path_width(inner, &suffix);
+                    let style = if active {
+                        Style::default().fg(ACCENT).bold()
+                    } else {
+                        Style::default()
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(disclosure, Style::default().fg(ACCENT)),
+                        Span::styled(fit(&path.to_string_lossy(), width), style),
+                        Span::styled(suffix, Style::default().fg(SECONDARY)),
+                    ]))
+                }
+                Row::Terminal(path, index) => {
+                    let session = &app.sessions[&path][index];
+                    let active = app
+                        .current
+                        .as_ref()
+                        .is_some_and(|(current, slot)| current == &path && *slot == index);
+                    let marker = if active { "* " } else { "  " };
+                    let suffix = if session.closing() {
+                        " 关闭中"
+                    } else if !session.ready {
+                        " 启动中"
+                    } else {
+                        ""
+                    };
+                    let width = usize::from(inner.width).saturating_sub(6 + suffix.width());
+                    ListItem::new(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(marker, Style::default().fg(ACCENT)),
+                        Span::raw(fit(&terminal_name(session, index), width)),
+                        Span::styled(suffix, Style::default().fg(SECONDARY)),
+                    ]))
+                }
             });
             let list = List::new(items)
                 .highlight_symbol("> ")
@@ -298,8 +372,8 @@ pub fn draw(
         frame.render_widget(Paragraph::new(status.as_str()).fg(ERROR), layout.detail);
     } else {
         let path = match app.focus {
-            Focus::History => app.selected.as_ref(),
-            Focus::Shell => app.current.as_ref(),
+            Focus::History => app.selected.as_ref().map(Row::path),
+            Focus::Shell => app.current.as_ref().map(|(path, _)| path),
         };
         if let Some(path) = path {
             frame.render_widget(
@@ -312,17 +386,20 @@ pub fn draw(
             );
         }
     }
-    let shortcuts = match (app.focus, area.width < 60) {
-        (Focus::History, true) => "点击/↑↓ Enter a Del F6",
-        (Focus::History, false) => "点击/↑↓  Enter 打开  a 添加  Del 删除  F6 切换  双击打开",
-        (Focus::Shell, true) => "F6 目录  Shift+PgUp/PgDn",
-        (Focus::Shell, false) => "F6 目录  Shift+PgUp/PgDn 翻页  exit 关闭会话",
-    };
     let exit = exit_button(area);
     let sidebar = sidebar_button(area);
     let hints = Rect {
         width: sidebar.x - area.x,
         ..layout.shortcuts
+    };
+    let shortcuts = match app.focus {
+        Focus::History if hints.width < 39 => "点击/↑↓ Enter a Del F6",
+        Focus::History if hints.width < 67 => "Enter 打开  Del 删除  F6 切换  n 新终端",
+        Focus::History => "点击/↑↓  Enter 打开  空格 展开  n 新终端  r 命名  Del 删除  F6 切换",
+        Focus::Shell if hints.width < 36 => "F6 目录  Esc×2 菜单",
+        Focus::Shell if hints.width < 50 => "F6 目录  Esc×2 菜单  Shift+PgUp/PgDn",
+        Focus::Shell if hints.width < 61 => "F6 目录  Esc×2 菜单  Shift+PgUp/PgDn 翻页  F2 命名",
+        Focus::Shell => "F6 目录  Esc×2 菜单  Shift+PgUp/PgDn 翻页  F2 命名  exit 关闭",
     };
     frame.render_widget(Paragraph::new(shortcuts).fg(SECONDARY), hints);
     let sidebar_label = match (sidebar.width, layout.history.is_some()) {
@@ -350,11 +427,11 @@ pub fn draw(
 fn draw_shell(frame: &mut Frame, app: &App, pane: Rect, tooltip_shown: bool) {
     let active = app.active();
     let focused = app.focus == Focus::Shell;
-    let name = active.map_or("PowerShell", |session| session.name);
-    let button = active.and_then(|_| shell_close_button(pane, name));
+    let label = shell_title(app);
+    let button = active.and_then(|_| shell_close_button(pane, &label));
     let title = button.map_or_else(
-        || name.to_owned(),
-        |button| fit(name, usize::from((button.x - pane.x).saturating_sub(3))),
+        || label.clone(),
+        |button| fit(&label, usize::from((button.x - pane.x).saturating_sub(3))),
     );
     let panel = panel(&title, focused);
     let area = panel.inner(pane);
@@ -442,6 +519,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, running: usize) {
     let area = frame.area();
     let (rect, title) = match modal {
         Modal::Path(_) => (centered(area, 72, 7), "添加目录"),
+        Modal::Rename(_) => (centered(area, 50, 7), "命名终端"),
         Modal::Quit(_) => (quit_dialog(area), "退出程序"),
         Modal::Session(_) => (session_dialog(area), "PowerShell"),
     };
@@ -453,16 +531,18 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, running: usize) {
         return;
     }
     match modal {
-        Modal::Path(field) => {
+        Modal::Path(field) | Modal::Rename(field) => {
             let (text, col) = field.visible(body.width);
             let line = Rect::new(body.x, body.y, body.width, 1);
             frame.render_widget(Paragraph::new(text), line);
             frame.set_cursor_position(Position::new(body.x + col, body.y));
             if body.height >= 2 {
-                let hint = if field.error.is_empty() {
+                let hint = if !field.error.is_empty() {
+                    field.error.as_str()
+                } else if matches!(modal, Modal::Path(_)) {
                     "Enter 打开  Esc 取消  Ctrl+V 粘贴"
                 } else {
-                    &field.error
+                    "Enter 确认  Esc 取消  留空恢复默认"
                 };
                 let color = if field.error.is_empty() {
                     SECONDARY

@@ -303,6 +303,13 @@ fn title_button_can_cancel_minimize_and_close_the_current_shell() {
     let mut tui = Tui::start(root.path(), Some("."));
     tui.expect("PS ");
     tui.expect("Windows PowerShell [X]");
+    tui.expect("Esc×2 菜单");
+    tui.send(
+        "$key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown'); 'key-' + $key.VirtualKeyCode\r",
+    );
+    tui.expect("$key.VirtualKeyCode");
+    tui.send("\x1b");
+    tui.expect("key-27"); // A single Esc reaches PowerShell after the shortcut window.
     tui.send("$memo = 'original-' + 'session'; $memo\r");
     tui.expect("original-session");
 
@@ -314,8 +321,20 @@ fn title_button_can_cancel_minimize_and_close_the_current_shell() {
     tui.send("$memo + '-kept'\r");
     tui.expect("original-session-kept");
 
+    tui.send("'input-' + 'preserved'");
+    tui.expect("'input-' + 'preserved'");
+    tui.send("\x1b");
+    thread::sleep(Duration::from_millis(60));
+    tui.send("\x1b");
+    tui.expect("> 最小化");
+    tui.send("\x1b"); // Cancel the menu and submit the original command line.
+    tui.send("\r");
+    tui.expect("input-preserved");
+
     tui.send("Start-Sleep -Milliseconds 700; 'background-' + 'finished'\r");
-    tui.click(59, 1);
+    tui.send("\x1b");
+    thread::sleep(Duration::from_millis(60));
+    tui.send("\x1b");
     tui.expect("> 最小化");
     tui.send("\r");
     tui.expect("会话已最小化");
@@ -481,5 +500,75 @@ fn double_click_opens_history_and_the_sidebar_toggle_keeps_live_sessions() {
     tui.send("q");
     tui.expect("关闭程序会结束 2 个 PowerShell 会话");
     tui.send("\x1b[A\r");
+    tui.exited();
+}
+
+#[test]
+fn expanded_tree_switches_and_renames_terminals_in_one_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = Tui::start(root.path(), Some("."));
+    tui.expect("PS ");
+    tui.send("$memo = 'first-' + 'terminal'; $memo\r");
+    tui.expect("first-terminal");
+
+    // n on the directory row opens a second terminal and auto-expands the tree.
+    tui.send("\x1b[17~"); // F6
+    tui.expect("Del 删除");
+    tui.send("n");
+    tui.expect("运行中×2");
+    tui.expect("Windows PowerShell 2/2");
+    tui.send("$memo = 'second-' + 'terminal'; $memo\r");
+    tui.expect("second-terminal");
+
+    // Clicking the first terminal's row switches back to it.
+    tui.click(10, 3);
+    tui.expect("Windows PowerShell 1/2");
+    tui.send("$memo + '-again'\r");
+    tui.expect("first-terminal-again");
+
+    // r on the selected terminal row renames it; the name shows in tree and title.
+    tui.send("\x1b[17~");
+    tui.expect("Del 删除");
+    tui.send("r");
+    tui.expect("命名终端");
+    tui.send("\x7f\x7f\x7f\x7f"); // Clear the prefilled 终端 1.
+    tui.send("build\r");
+    tui.expect("build 1/2");
+
+    // The +/- control is distinct from the > selection marker.
+    tui.click(4, 2);
+    tui.expect("> + ");
+    tui.click(4, 2);
+    tui.expect("> - ");
+    tui.click(4, 2);
+    tui.expect("> + ");
+    tui.send(" ");
+    tui.expect("> - ");
+
+    // The second terminal row activates the second session.
+    tui.click(10, 4);
+    tui.expect("Windows PowerShell 2/2");
+    tui.send("$memo + '-again'\r");
+    tui.expect("second-terminal-again");
+
+    // x on the terminal row closes just that terminal; the sibling stays current.
+    tui.send("\x1b[17~");
+    tui.expect("Del 删除");
+    tui.send("x");
+    tui.expect("确定关闭当前会话？");
+    tui.send("\x1b[A\x1b[A"); // Minimize -> Cancel -> Close
+    tui.expect("> 关闭");
+    tui.send("\r");
+    tui.expect("PowerShell 已退出");
+    tui.expect("build");
+
+    // Enter restores the remaining terminal, then exit ends it.
+    tui.send("\r");
+    tui.expect("build");
+    tui.send("$memo + '-restored'\r");
+    tui.expect("first-terminal-restored");
+    tui.send("exit\r");
+    tui.expect("PowerShell 已退出");
+    tui.send("q");
     tui.exited();
 }
