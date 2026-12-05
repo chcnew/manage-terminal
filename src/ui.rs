@@ -1,19 +1,25 @@
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
 use ratatui::{
     Frame,
+    buffer::Buffer,
     layout::{Position, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Widget, Wrap},
 };
-use tui_term::widget::{Cursor, PseudoTerminal};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Focus, Modal};
+use crate::app::{App, Focus, Modal, QuitAction, SessionAction};
 
 const ACCENT: Color = Color::LightCyan;
 const SECONDARY: Color = Color::Gray;
 const ERROR: Color = Color::LightYellow;
+const BUTTON: Color = Color::Rgb(48, 59, 72);
 
 pub struct Layout {
     pub history: Option<Rect>,
@@ -60,11 +66,176 @@ impl Layout {
     }
 }
 
-pub fn shell_body(area: Rect) -> Rect {
+pub fn pane_body(area: Rect) -> Rect {
     Block::bordered().inner(area)
 }
 
-pub fn draw(frame: &mut Frame, app: &App, list_state: &mut ListState) {
+pub fn exit_button(area: Rect) -> Rect {
+    let width = area.width.min(8);
+    Rect::new(
+        area.right() - width,
+        area.bottom().saturating_sub(1),
+        width,
+        u16::from(area.height > 0),
+    )
+}
+
+pub fn shell_close_button(pane: Rect, title: &str) -> Option<Rect> {
+    if pane.height == 0 || pane.width < 5 {
+        return None;
+    }
+    let column = (title.width() as u16 + 3).min(pane.width - 4);
+    Some(Rect::new(pane.x + column, pane.y, 3, 1))
+}
+
+pub fn history_hit<'a>(
+    app: &'a App,
+    body: Rect,
+    state: &ListState,
+    position: Position,
+) -> Option<&'a PathBuf> {
+    if !body.contains(position) {
+        return None;
+    }
+    app.rows()
+        .get(state.offset() + usize::from(position.y - body.y))
+        .copied()
+}
+
+pub struct PathTooltip {
+    pub row: u16,
+    bounds: Rect,
+    lines: Vec<String>,
+    offset: usize,
+    show_at: Instant,
+}
+
+impl PathTooltip {
+    pub fn new(
+        app: &App,
+        area: Rect,
+        history: Rect,
+        list: &ListState,
+        position: Position,
+    ) -> Option<Self> {
+        let body = pane_body(history);
+        let path = history_hit(app, body, list, position)?;
+        let text = display_text(&path.to_string_lossy());
+        if text.width() <= history_path_width(body, history_suffix(app, path)) || area.height < 6 {
+            return None;
+        }
+
+        let right = area.right() - history.right();
+        let (x, available) = if right >= 24 {
+            (history.right(), right)
+        } else {
+            (area.x, area.width)
+        };
+        let width = (text.width() + 2).clamp(6, 94).min(usize::from(available)) as u16;
+        if width < 6 {
+            return None;
+        }
+        let lines = wrap_path(&text, usize::from(width - 2));
+        let bottom = area.bottom() - 2;
+        let height = (lines.len() + 2).min(usize::from(bottom - area.y)) as u16;
+        let y = if x == area.x {
+            position.y + 1
+        } else {
+            position.y
+        };
+        let bounds = Rect::new(x, y.min(bottom - height), width, height);
+        Some(Self {
+            row: position.y,
+            bounds,
+            lines,
+            offset: 0,
+            show_at: Instant::now() + Duration::from_millis(350),
+        })
+    }
+
+    pub fn ready(&self) -> bool {
+        Instant::now() >= self.show_at
+    }
+
+    fn content_height(&self) -> usize {
+        usize::from(self.bounds.height - 2)
+    }
+
+    pub fn scroll(&mut self, step: isize) {
+        self.offset = self
+            .offset
+            .saturating_add_signed(step)
+            .min(self.lines.len().saturating_sub(self.content_height()));
+    }
+
+    fn draw(&self, frame: &mut Frame) {
+        // Resizing may update the frame before the resize event is read.
+        if frame.area().intersection(self.bounds) != self.bounds {
+            return;
+        }
+        let mut block = panel("完整路径", true).style(Style::default().fg(Color::White).bg(BUTTON));
+        if self.lines.len() > self.content_height() {
+            block = block.title_bottom(Line::from(" 滚轮翻看 "));
+        }
+        let body = block.inner(self.bounds);
+        let lines = self
+            .lines
+            .iter()
+            .skip(self.offset)
+            .take(self.content_height())
+            .map(|text| Line::raw(text.as_str()))
+            .collect::<Vec<_>>();
+        frame.render_widget(Clear, self.bounds);
+        frame.render_widget(block, self.bounds);
+        frame.render_widget(Paragraph::new(lines), body);
+    }
+}
+
+fn wrap_path(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut cells = 0;
+    for grapheme in text.graphemes(true) {
+        let used = grapheme.width();
+        if cells + used > width && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            cells = 0;
+        }
+        line.push_str(grapheme);
+        cells += used;
+    }
+    lines.push(line);
+    lines
+}
+
+fn history_suffix(app: &App, path: &Path) -> &'static str {
+    let live = app.sessions.get(path);
+    if live.is_some_and(|session| session.closing()) {
+        " 关闭中"
+    } else if !app.history.iter().any(|entry| entry == path) {
+        if live.is_some_and(|session| session.ready) {
+            " 仅本次"
+        } else {
+            " 启动中"
+        }
+    } else if live.is_some() {
+        " 运行中"
+    } else {
+        ""
+    }
+}
+
+fn history_path_width(body: Rect, suffix: &str) -> usize {
+    // The selection marker and the active-session marker each occupy two cells.
+    usize::from(body.width).saturating_sub(4 + suffix.width())
+}
+
+pub fn draw(
+    frame: &mut Frame,
+    app: &App,
+    list_state: &mut ListState,
+    tooltip: Option<&PathTooltip>,
+) {
     let area = frame.area();
     let layout = Layout::new(area, app.focus);
     if let Some(history) = layout.history {
@@ -81,21 +252,9 @@ pub fn draw(frame: &mut Frame, app: &App, list_state: &mut ListState) {
             list_state.select(selected);
             let items = rows.into_iter().map(|path| {
                 let active = Some(path) == app.current.as_ref();
-                let live = app.sessions.get(path);
-                let suffix = if !app.history.contains(path) {
-                    if live.is_some_and(|session| session.ready) {
-                        " 仅本次"
-                    } else {
-                        " 启动中"
-                    }
-                } else if live.is_some() {
-                    " 运行中"
-                } else {
-                    ""
-                };
+                let suffix = history_suffix(app, path);
                 let prefix = if active { "* " } else { "  " };
-                let width =
-                    usize::from(inner.width).saturating_sub(2 + prefix.width() + suffix.width());
+                let width = history_path_width(inner, suffix);
                 ListItem::new(Line::from(vec![
                     Span::styled(prefix, Style::default().fg(ACCENT)),
                     Span::raw(fit(&path.to_string_lossy(), width)),
@@ -116,7 +275,7 @@ pub fn draw(frame: &mut Frame, app: &App, list_state: &mut ListState) {
         }
     }
     if let Some(shell) = layout.shell {
-        draw_shell(frame, app, shell);
+        draw_shell(frame, app, shell, tooltip.is_some());
     }
 
     if let Some(status) = &app.status {
@@ -138,24 +297,49 @@ pub fn draw(frame: &mut Frame, app: &App, list_state: &mut ListState) {
         }
     }
     let shortcuts = match (app.focus, area.width < 60) {
-        (Focus::History, true) => "↑↓ Enter a Del F6 q",
-        (Focus::History, false) => "↑↓ 选择  Enter 打开  a 添加  Del 删除  F6 切换  q 退出",
+        (Focus::History, true) => "点击/↑↓ Enter a Del F6",
+        (Focus::History, false) => "点击/↑↓  Enter 打开  a 添加  Del 删除  F6 切换",
         (Focus::Shell, true) => "F6 目录  Shift+PgUp/PgDn",
         (Focus::Shell, false) => "F6 目录  Shift+PgUp/PgDn 翻页  exit 关闭会话",
     };
-    frame.render_widget(Paragraph::new(shortcuts).fg(SECONDARY), layout.shortcuts);
+    let exit = exit_button(area);
+    let hints = Rect {
+        width: layout.shortcuts.width.saturating_sub(exit.width),
+        ..layout.shortcuts
+    };
+    frame.render_widget(Paragraph::new(shortcuts).fg(SECONDARY), hints);
+    let label = if app.focus == Focus::History && exit.width == 8 {
+        " q 退出 "
+    } else {
+        " 退出 "
+    };
+    frame.render_widget(Paragraph::new(label).fg(Color::White).bg(BUTTON), exit);
 
     if let Some(modal) = &app.modal {
-        draw_modal(frame, modal);
+        draw_modal(frame, modal, app.running_session_count());
+    } else if let Some(tooltip) = tooltip {
+        tooltip.draw(frame);
     }
 }
 
-fn draw_shell(frame: &mut Frame, app: &App, pane: Rect) {
+fn draw_shell(frame: &mut Frame, app: &App, pane: Rect, tooltip_shown: bool) {
     let active = app.active();
     let focused = app.focus == Focus::Shell;
-    let panel = panel(active.map_or("PowerShell", |session| session.name), focused);
+    let name = active.map_or("PowerShell", |session| session.name);
+    let button = active.and_then(|_| shell_close_button(pane, name));
+    let title = button.map_or_else(
+        || name.to_owned(),
+        |button| fit(name, usize::from((button.x - pane.x).saturating_sub(3))),
+    );
+    let panel = panel(&title, focused);
     let area = panel.inner(pane);
     frame.render_widget(panel, pane);
+    if let Some(button) = button {
+        frame.render_widget(
+            Paragraph::new("[X]").fg(Color::White).bg(BUTTON).bold(),
+            button,
+        );
+    }
     let Some(session) = active else {
         frame.render_widget(
             Paragraph::new("选择目录后按 Enter 打开").fg(SECONDARY),
@@ -171,11 +355,13 @@ fn draw_shell(frame: &mut Frame, app: &App, pane: Rect) {
         return;
     }
     session.screen(|screen| {
-        frame.render_widget(
-            PseudoTerminal::new(screen).cursor(Cursor::default().visibility(false)),
-            area,
-        );
-        if focused && app.modal.is_none() && !screen.hide_cursor() && screen.scrollback() == 0 {
+        frame.render_widget(ShellScreen(screen), area);
+        if focused
+            && !tooltip_shown
+            && app.modal.is_none()
+            && !screen.hide_cursor()
+            && screen.scrollback() == 0
+        {
             let (row, col) = screen.cursor_position();
             if row < area.height && col < area.width {
                 frame.set_cursor_position(Position::new(area.x + col, area.y + row));
@@ -184,19 +370,53 @@ fn draw_shell(frame: &mut Frame, app: &App, pane: Rect) {
     });
 }
 
-fn draw_modal(frame: &mut Frame, modal: &Modal) {
+struct ShellScreen<'a>(&'a vt100::Screen);
+
+impl Widget for ShellScreen<'_> {
+    fn render(self, area: Rect, buffer: &mut Buffer) {
+        for y in 0..area.height {
+            for x in 0..area.width {
+                let Some(source) = self.0.cell(y, x) else {
+                    continue;
+                };
+                let target = &mut buffer[(area.x + x, area.y + y)];
+                if source.has_contents() && !(source.is_wide() && x + 1 == area.width) {
+                    target.set_symbol(source.contents());
+                }
+                let mut style = Style::default()
+                    .fg(shell_color(source.fgcolor()))
+                    .bg(shell_color(source.bgcolor()));
+                for (enabled, modifier) in [
+                    (source.bold(), Modifier::BOLD),
+                    (source.dim(), Modifier::DIM),
+                    (source.italic(), Modifier::ITALIC),
+                    (source.underline(), Modifier::UNDERLINED),
+                    (source.inverse(), Modifier::REVERSED),
+                ] {
+                    if enabled {
+                        style = style.add_modifier(modifier);
+                    }
+                }
+                target.set_style(style);
+            }
+        }
+    }
+}
+
+fn shell_color(color: vt100::Color) -> Color {
+    match color {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(index) => Color::Indexed(index),
+        vt100::Color::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
+    }
+}
+
+fn draw_modal(frame: &mut Frame, modal: &Modal, running: usize) {
     let area = frame.area();
-    let height = area.height.min(7);
-    let width = area.width.min(72);
-    let rect = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
-        height,
-    );
-    let title = match modal {
-        Modal::Path(_) => "添加目录",
-        Modal::Quit => "退出",
+    let (rect, title) = match modal {
+        Modal::Path(_) => (centered(area, 72, 7), "添加目录"),
+        Modal::Quit(_) => (quit_dialog(area), "退出程序"),
+        Modal::Session(_) => (session_dialog(area), "PowerShell"),
     };
     let block = panel(title, true);
     let body = block.inner(rect);
@@ -228,12 +448,100 @@ fn draw_modal(frame: &mut Frame, modal: &Modal) {
                 );
             }
         }
-        Modal::Quit => frame.render_widget(
-            Paragraph::new("关闭所有 PowerShell 会话并退出？\nEnter 确认  Esc 取消")
-                .wrap(Wrap { trim: false }),
-            body,
-        ),
+        Modal::Quit(selected) => {
+            let prompt = if running == 0 {
+                "会话已全部结束。关闭程序？".into()
+            } else {
+                format!("关闭程序会结束 {running} 个 PowerShell 会话。")
+            };
+            frame.render_widget(Paragraph::new(prompt), dialog_row(body, 0));
+            for (action, button) in quit_buttons(area) {
+                let label = match action {
+                    QuitAction::Close => "关闭",
+                    QuitAction::Cancel => "取消",
+                };
+                draw_dialog_button(frame, button, label, *selected == action);
+            }
+            frame.render_widget(
+                Paragraph::new("↑↓ 选择  Enter 确认  Esc 取消").fg(SECONDARY),
+                dialog_row(body, 3),
+            );
+        }
+        Modal::Session(selected) => {
+            frame.render_widget(
+                Paragraph::new("确定关闭当前会话？"),
+                Rect { height: 1, ..body },
+            );
+            for (action, button) in session_buttons(area) {
+                let label = match action {
+                    SessionAction::Close => "关闭",
+                    SessionAction::Cancel => "取消",
+                    SessionAction::Minimize => "最小化",
+                };
+                draw_dialog_button(frame, button, label, action == *selected);
+            }
+            if body.height > 4 {
+                frame.render_widget(
+                    Paragraph::new("↑↓ 选择  Enter 确认  Esc 取消").fg(SECONDARY),
+                    Rect::new(body.x, body.y + 4, body.width, 1),
+                );
+            }
+        }
     }
+}
+
+fn draw_dialog_button(frame: &mut Frame, button: Rect, label: &str, focused: bool) {
+    let marker = if focused { "> " } else { "  " };
+    let style = if focused {
+        Style::default().fg(Color::Black).bg(ACCENT).bold()
+    } else {
+        Style::default().fg(Color::White).bg(BUTTON)
+    };
+    frame.render_widget(
+        Paragraph::new(format!("{marker}{label}")).style(style),
+        button,
+    );
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+fn session_dialog(area: Rect) -> Rect {
+    centered(area, 44, 8)
+}
+
+fn quit_dialog(area: Rect) -> Rect {
+    centered(area, 50, 7)
+}
+
+pub fn quit_buttons(area: Rect) -> [(QuitAction, Rect); 2] {
+    let body = pane_body(quit_dialog(area));
+    [
+        (QuitAction::Close, dialog_row(body, 1)),
+        (QuitAction::Cancel, dialog_row(body, 2)),
+    ]
+}
+
+pub fn session_buttons(area: Rect) -> [(SessionAction, Rect); 3] {
+    let body = pane_body(session_dialog(area));
+    SessionAction::ALL.map(|action| (action, dialog_row(body, action as u16 + 1)))
+}
+
+fn dialog_row(body: Rect, row: u16) -> Rect {
+    Rect::new(
+        body.x,
+        body.y + row.min(body.height),
+        body.width,
+        u16::from(row < body.height),
+    )
 }
 
 fn panel(title: &str, focused: bool) -> Block<'_> {
@@ -248,11 +556,14 @@ fn panel(title: &str, focused: bool) -> Block<'_> {
         .border_style(style)
 }
 
-fn fit(text: &str, width: usize) -> String {
-    let text: String = text
-        .chars()
+fn display_text(text: &str) -> String {
+    text.chars()
         .map(|ch| if ch.is_control() { '�' } else { ch })
-        .collect();
+        .collect()
+}
+
+fn fit(text: &str, width: usize) -> String {
+    let text = display_text(text);
     if text.width() <= width {
         return text;
     }

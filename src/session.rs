@@ -2,6 +2,7 @@ use std::{
     env,
     ffi::OsStr,
     io::{ErrorKind, Read, Write},
+    num::NonZeroU16,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -98,7 +99,7 @@ impl vt100::Callbacks for TerminalReplies {
                 format!(
                     "\x1b[{};{}R",
                     row + 1,
-                    col.saturating_add(1).min(screen.size().1)
+                    col.saturating_add(1).min(screen.size().1.get())
                 )
             }
             (None, None, [[5]], 'n') => "\x1b[0n".into(),
@@ -127,8 +128,8 @@ impl Session {
         let (input, keys) = mpsc::sync_channel(128);
         let shared = Arc::new(Shared {
             parser: Mutex::new(vt100::Parser::new_with_callbacks(
-                size.rows,
-                size.cols,
+                NonZeroU16::new(size.rows).unwrap(),
+                NonZeroU16::new(size.cols).unwrap(),
                 2_000,
                 TerminalReplies(input.clone()),
             )),
@@ -172,7 +173,7 @@ impl Session {
     pub fn scroll(&self, pages: i32) {
         let mut parser = self.shared.parser.lock().unwrap();
         let screen = parser.screen_mut();
-        let page = i32::from(screen.size().0.saturating_sub(1).max(1));
+        let page = i32::from(screen.size().0.get().saturating_sub(1).max(1));
         let offset = screen
             .scrollback()
             .saturating_add_signed((pages * page) as isize);
@@ -211,6 +212,10 @@ impl Session {
     pub fn close(&self) {
         self.shared.closing.store(true, Ordering::Relaxed);
         self.worker.thread().unpark();
+    }
+
+    pub fn closing(&self) -> bool {
+        self.shared.closing.load(Ordering::Relaxed)
     }
 
     pub fn join(self) {
@@ -297,12 +302,10 @@ fn run(
                 }
                 let wanted = *shared.size.lock().unwrap();
                 if wanted != size {
-                    shared
-                        .parser
-                        .lock()
-                        .unwrap()
-                        .screen_mut()
-                        .set_size(wanted.rows, wanted.cols);
+                    shared.parser.lock().unwrap().set_size(
+                        NonZeroU16::new(wanted.rows).unwrap(),
+                        NonZeroU16::new(wanted.cols).unwrap(),
+                    );
                     pty.master.resize(wanted).context("无法调整终端尺寸")?;
                     shared.dirty.store(true, Ordering::Relaxed);
                     size = wanted;

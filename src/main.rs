@@ -4,9 +4,47 @@ mod input;
 mod session;
 mod ui;
 
-use std::{env, path::PathBuf};
+use std::{env, io, path::PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use crossterm::{
+    cursor::Show,
+    event::{DisableMouseCapture, EnableMouseCapture},
+    execute,
+    style::Print,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, enable_raw_mode},
+};
+
+pub(crate) struct MouseCapture {
+    pub paused: bool,
+}
+
+impl MouseCapture {
+    pub fn toggle(&mut self) -> io::Result<()> {
+        let mut stdout = io::stdout().lock();
+        if self.paused {
+            execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        } else {
+            execute!(stdout, DisableMouseCapture)?;
+            enable_raw_mode()?;
+            // Windows Terminal can translate the wheel into arrow keys on the alternate screen.
+            execute!(
+                stdout,
+                LeaveAlternateScreen,
+                Show,
+                Print("\r\nCtrl+滚轮调整字号  Ctrl+F7 返回\r\n")
+            )?;
+        }
+        self.paused = !self.paused;
+        Ok(())
+    }
+}
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
+}
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
@@ -31,5 +69,8 @@ fn main() -> Result<()> {
     session::use_system_conpty()?;
 
     let app = app::App::new();
-    ratatui::run(|terminal| app.run(terminal, path.map(PathBuf::from)))
+    // Save the host input mode before Ratatui switches to raw mode.
+    execute!(io::stdout(), EnableMouseCapture).context("无法启用鼠标输入")?;
+    let mut mouse = MouseCapture { paused: false };
+    ratatui::run(|terminal| app.run(terminal, path.map(PathBuf::from), &mut mouse))
 }

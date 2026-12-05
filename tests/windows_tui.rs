@@ -3,6 +3,7 @@
 use std::{
     fs,
     io::{Read, Write},
+    num::NonZeroU16,
     path::Path,
     sync::{Arc, Mutex},
     thread,
@@ -34,7 +35,11 @@ impl Tui {
         let mut reader = pair.master.try_clone_reader().unwrap();
         let mut writer = pair.master.take_writer().unwrap();
         let child = pair.slave.spawn_command(command).unwrap();
-        let screen = Arc::new(Mutex::new(vt100::Parser::new(size.rows, size.cols, 0)));
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(
+            NonZeroU16::new(size.rows).unwrap(),
+            NonZeroU16::new(size.cols).unwrap(),
+            0,
+        )));
         let view = screen.clone();
         let output = Arc::new(Mutex::new(Vec::new()));
         let captured = output.clone();
@@ -81,17 +86,20 @@ impl Tui {
     }
 
     fn resize(&self, cols: u16, rows: u16) {
-        self.screen
-            .lock()
-            .unwrap()
-            .screen_mut()
-            .set_size(rows, cols);
+        self.screen.lock().unwrap().set_size(
+            NonZeroU16::new(rows).unwrap(),
+            NonZeroU16::new(cols).unwrap(),
+        );
         self.master.resize(Self::size(cols, rows)).unwrap();
     }
 
     fn send(&mut self, text: &str) {
         self.writer.write_all(text.as_bytes()).unwrap();
         self.writer.flush().unwrap();
+    }
+
+    fn click(&mut self, column: u16, row: u16) {
+        self.send(&format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m"));
     }
 
     fn expect(&self, expected: &str) {
@@ -155,9 +163,9 @@ fn switches_live_shells_and_removes_only_saved_history() {
     tui.send("if ((Get-Location).Path.EndsWith('目录 乙')) { 'second-' + 'cwd' }\r");
     tui.expect("second-cwd");
 
-    tui.send("\x1b[17~");
+    tui.click(5, 3); // Select the second directory while PowerShell has focus.
     tui.expect("Del 删除");
-    tui.send("\x1b[B\r");
+    tui.send("\r");
     tui.expect("background-done");
     tui.send("$memo\r");
     tui.expect("still-alive");
@@ -200,9 +208,14 @@ fn switches_live_shells_and_removes_only_saved_history() {
     tui.send("exit\r");
     tui.expect("PowerShell 已退出");
 
-    tui.send("q");
-    tui.expect("关闭所有");
-    tui.send("\r");
+    tui.click(58, 20); // Exit button while another session is still running.
+    tui.expect("关闭程序会结束 1 个 PowerShell 会话");
+    tui.expect("> 取消");
+    tui.click(25, 10); // Cancel and leave the background session running.
+    tui.expect("PowerShell 已退出");
+    tui.click(58, 20);
+    tui.expect("关闭程序会结束 1 个 PowerShell 会话");
+    tui.click(25, 9); // Close at the resized viewport's dialog position.
     tui.exited();
     drop(tui);
 
@@ -253,6 +266,166 @@ fn handles_stale_paths_and_preserves_invalid_history() {
     assert_eq!(fs::read_to_string(&history).unwrap(), invalid);
     tui.send("exit\r");
     tui.expect("PowerShell 已退出");
+    tui.send("q");
+    tui.exited();
+}
+
+#[test]
+fn clicks_the_visible_row_in_a_scrolled_history() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("manage-terminal");
+    fs::create_dir(&store).unwrap();
+    let history = store.join("history.json");
+    let mut paths: Vec<_> = (0..35)
+        .map(|number| root.path().join(format!("目录 {number:02}")))
+        .collect();
+    fs::write(&history, serde_json::to_vec(&paths).unwrap()).unwrap();
+
+    let mut tui = Tui::start(root.path(), None);
+    tui.expect("目录 00");
+    tui.send("\x1b[F"); // End scrolls past the first nine entries.
+    tui.expect("目录 34");
+    tui.click(5, 3);
+    tui.send("\x1b[3~");
+    tui.expect("已删除目录历史");
+
+    paths.remove(10);
+    let saved: Vec<std::path::PathBuf> =
+        serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
+    assert_eq!(saved, paths);
+    tui.send("q");
+    tui.exited();
+}
+
+#[test]
+fn title_button_can_cancel_minimize_and_close_the_current_shell() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = Tui::start(root.path(), Some("."));
+    tui.expect("PS ");
+    tui.expect("Windows PowerShell [X]");
+    tui.send("$memo = 'original-' + 'session'; $memo\r");
+    tui.expect("original-session");
+
+    tui.click(59, 1);
+    tui.expect("确定关闭当前会话？");
+    tui.expect("> 最小化");
+    tui.expect("  取消");
+    tui.click(43, 15); // 取消
+    tui.send("$memo + '-kept'\r");
+    tui.expect("original-session-kept");
+
+    tui.send("Start-Sleep -Milliseconds 700; 'background-' + 'finished'\r");
+    tui.click(59, 1);
+    tui.expect("> 最小化");
+    tui.send("\r");
+    tui.expect("会话已最小化");
+    tui.expect("选择目录后按 Enter 打开");
+    tui.send("q");
+    tui.expect("关闭程序会结束 1 个 PowerShell 会话");
+    tui.expect("> 取消");
+    tui.send("\r"); // The default cancels quit, including for a minimized session.
+    tui.expect("会话已最小化");
+    tui.send("\r");
+    tui.expect("background-finished");
+    tui.send("$memo + '-restored'\r");
+    tui.expect("original-session-restored");
+
+    tui.click(59, 1);
+    tui.expect("> 最小化");
+    tui.click(43, 14); // 关闭
+    tui.expect("选择目录后按 Enter 打开");
+    tui.expect("Del 删除");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while tui
+        .screen
+        .lock()
+        .unwrap()
+        .screen()
+        .contents()
+        .contains("关闭中")
+    {
+        assert!(Instant::now() < deadline, "PowerShell did not close");
+        thread::sleep(Duration::from_millis(30));
+    }
+    tui.send("\r");
+    tui.expect("PS ");
+    tui.send("if ($null -eq $memo) { 'fresh-' + 'session' }\r");
+    tui.expect("fresh-session");
+    tui.send("exit\r");
+    tui.expect("PowerShell 已退出");
+    tui.send("q");
+    tui.exited();
+}
+
+#[test]
+fn rapid_viewport_changes_keep_the_shell_and_exit_dialog_usable() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = Tui::start(root.path(), Some("."));
+    tui.expect("PS ");
+    tui.send("$memo = 'kept-' + 'after-resize'; Start-Sleep -Milliseconds 700; 1..80\r");
+
+    for (width, height) in [
+        (95, 28),
+        (75, 24),
+        (81, 14),
+        (49, 12),
+        (160, 35),
+        (72, 18),
+        (100, 25),
+    ] {
+        tui.resize(width, height);
+        thread::sleep(Duration::from_millis(12));
+    }
+    tui.expect("最近目录");
+    // At 100×25, the sidebar spans 30 columns and the footer two rows.
+    tui.send("$w = $Host.UI.RawUI.WindowSize; \"$($w.Width)x$($w.Height) $memo\"\r");
+    tui.expect("68x21 kept-after-resize");
+
+    tui.send("\x1b[18;5~"); // Ctrl+F7 lets the host handle mouse-wheel zoom.
+    tui.expect("Ctrl+滚轮调整字号");
+    assert!(!tui.screen.lock().unwrap().screen().alternate_screen());
+    tui.resize(92, 24);
+    tui.send("\x1b[18;5~");
+    tui.expect("已恢复鼠标操作");
+    assert!(tui.screen.lock().unwrap().screen().alternate_screen());
+    tui.send("$w = $Host.UI.RawUI.WindowSize; \"$($w.Width)x$($w.Height) $memo\"\r");
+    tui.expect("63x20 kept-after-resize");
+
+    tui.click(89, 24);
+    tui.expect("> 取消");
+    tui.resize(66, 16);
+    tui.expect("关闭程序");
+    tui.click(17, 7); // Close at the dialog position after resizing.
+    tui.exited();
+}
+
+#[test]
+fn hovering_reveals_a_long_path_and_scrolls_it_in_a_narrow_window() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("manage-terminal");
+    fs::create_dir(&store).unwrap();
+    let long = format!("D:\\完整开头\\{}\\END-SENTINEL", "nested-part\\".repeat(22));
+    fs::write(
+        store.join("history.json"),
+        serde_json::to_vec(&[r"D:\SHORT-ENTRY", &long]).unwrap(),
+    )
+    .unwrap();
+    let mut tui = Tui::start(root.path(), None);
+    tui.expect("END-SENTINEL");
+    tui.send("\x1b[<35;5;3M"); // Hover the unselected second row.
+    tui.expect("完整路径");
+    tui.expect("D:\\完整开头");
+
+    tui.resize(40, 10);
+    tui.expect("点击/↑↓");
+    tui.send("\x1b[<35;5;3M");
+    tui.expect("滚轮翻看");
+    tui.expect("D:\\完整开头");
+    tui.send("\x1b[<65;5;3M");
+    tui.expect("END-SENTINEL");
+
+    tui.send("\x1b[<35;5;9M"); // Moving onto the footer dismisses the tooltip.
+    tui.expect("SHORT-ENTRY");
     tui.send("q");
     tui.exited();
 }

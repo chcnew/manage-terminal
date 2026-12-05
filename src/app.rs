@@ -5,10 +5,18 @@ use std::{
 };
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::{DefaultTerminal, layout::Rect};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use ratatui::{
+    DefaultTerminal,
+    layout::{Position, Rect},
+    widgets::ListState,
+};
 
 use crate::{
+    MouseCapture,
     history::{self, History},
     input::{PathInput, shell_key},
     session::{self, Session},
@@ -23,7 +31,38 @@ pub enum Focus {
 
 pub enum Modal {
     Path(PathInput),
-    Quit,
+    Quit(QuitAction),
+    Session(SessionAction),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QuitAction {
+    Close,
+    Cancel,
+}
+
+impl QuitAction {
+    const fn toggle(self) -> Self {
+        match self {
+            Self::Close => Self::Cancel,
+            Self::Cancel => Self::Close,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SessionAction {
+    Close,
+    Cancel,
+    Minimize,
+}
+
+impl SessionAction {
+    pub const ALL: [Self; 3] = [Self::Close, Self::Cancel, Self::Minimize];
+
+    fn shift(self, step: usize) -> Self {
+        Self::ALL[(self as usize + step) % Self::ALL.len()]
+    }
 }
 
 pub struct App {
@@ -73,52 +112,202 @@ impl App {
             .and_then(|path| self.sessions.get(path))
     }
 
-    pub fn run(mut self, terminal: &mut DefaultTerminal, initial: Option<PathBuf>) -> Result<()> {
-        let mut size = terminal.size()?;
-        if let Some(path) = initial {
-            let area = Rect::new(0, 0, size.width, size.height);
-            if let Err(error) = self.open(&path, area, true) {
-                self.status = Some(format!("{error:#}"));
-            }
+    pub fn running_session_count(&self) -> usize {
+        self.sessions
+            .values()
+            .filter(|session| !session.closing())
+            .count()
+    }
+
+    fn request_quit(&mut self) -> bool {
+        if self.running_session_count() == 0 {
+            return true;
+        }
+        self.modal = Some(Modal::Quit(QuitAction::Cancel));
+        false
+    }
+
+    pub fn run(
+        mut self,
+        terminal: &mut DefaultTerminal,
+        initial: Option<PathBuf>,
+        mouse_capture: &mut MouseCapture,
+    ) -> Result<()> {
+        let size = terminal.size()?;
+        let mut area = Rect::new(0, 0, size.width, size.height);
+        if let Some(path) = initial
+            && let Err(error) = self.open(&path, area, true)
+        {
+            self.status = Some(format!("{error:#}"));
         }
 
         let mut redraw = true;
-        let mut list = ratatui::widgets::ListState::default();
+        let mut list = ListState::default();
+        let mut tooltip: Option<ui::PathTooltip> = None;
+        let mut tooltip_shown = false;
         loop {
-            redraw |= self.update_sessions();
+            if self.update_sessions() {
+                tooltip = None;
+                redraw = true;
+            }
+            let visible_tooltip = tooltip.as_ref().filter(|tip| tip.ready());
+            redraw |= visible_tooltip.is_some() != tooltip_shown;
             if self.active().is_some_and(Session::dirty) {
                 redraw = true;
             }
-            if redraw {
-                terminal.draw(|frame| ui::draw(frame, &self, &mut list))?;
+            if redraw && !mouse_capture.paused {
+                let frame = terminal.draw(|frame| {
+                    self.resize(frame.area());
+                    ui::draw(frame, &self, &mut list, visible_tooltip);
+                })?;
+                area = frame.area;
+                tooltip_shown = visible_tooltip.is_some();
                 redraw = false;
             }
             if !event::poll(Duration::from_millis(25))? {
                 continue;
             }
-            let ev = event::read()?;
-            if let Event::Resize(width, height) = ev {
-                size = ratatui::layout::Size::new(width, height);
-            }
-            let area = Rect::new(0, 0, size.width, size.height);
-            match ev {
+            match event::read()? {
+                Event::Key(key)
+                    if key.code == KeyCode::F(7)
+                        && key.modifiers == KeyModifiers::CONTROL
+                        && key.kind != KeyEventKind::Release =>
+                {
+                    if key.kind == KeyEventKind::Press {
+                        match mouse_capture.toggle() {
+                            Ok(()) if mouse_capture.paused => {}
+                            Ok(()) => {
+                                terminal.clear()?;
+                                self.status = Some("已恢复鼠标操作".into());
+                            }
+                            Err(error) => {
+                                self.status = Some(format!("无法切换字号调整模式  {error}"))
+                            }
+                        }
+                    }
+                }
+                _ if mouse_capture.paused => continue,
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     if self.key(key, area) {
                         return Ok(());
                     }
                 }
                 Event::Paste(text) => self.paste(text),
-                Event::Resize(..) => self.resize(area),
+                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => {
+                    let position = Position::new(mouse.column, mouse.row);
+                    let pane = ui::Layout::new(area, self.focus).history.filter(|pane| {
+                        self.modal.is_none()
+                            && mouse.modifiers.is_empty()
+                            && ui::pane_body(*pane).contains(position)
+                    });
+                    if pane.is_none() || tooltip.as_ref().is_none_or(|tip| tip.row != position.y) {
+                        tooltip = pane.and_then(|pane| {
+                            ui::PathTooltip::new(&self, area, pane, &list, position)
+                        });
+                    }
+                    continue;
+                }
+                Event::Mouse(mouse)
+                    if mouse.modifiers.is_empty()
+                        && matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        ) =>
+                {
+                    if let Some(tip) = tooltip.as_mut().filter(|tip| tip.ready()) {
+                        tip.scroll(if mouse.kind == MouseEventKind::ScrollUp {
+                            -3
+                        } else {
+                            3
+                        });
+                        redraw = true;
+                    }
+                    continue;
+                }
+                Event::Mouse(mouse)
+                    if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                        && mouse.modifiers.is_empty() =>
+                {
+                    if self.click(mouse, area, &list) {
+                        return Ok(());
+                    }
+                }
+                Event::Resize(..) | Event::FocusLost => {}
                 _ => continue,
             }
+            tooltip = None;
             redraw = true;
         }
+    }
+
+    fn click(&mut self, mouse: MouseEvent, area: Rect, list: &ListState) -> bool {
+        let position = Position::new(mouse.column, mouse.row);
+        if let Some(modal) = &self.modal {
+            if matches!(modal, Modal::Session(_))
+                && let Some((action, _)) = ui::session_buttons(area)
+                    .into_iter()
+                    .find(|(_, button)| button.contains(position))
+            {
+                self.modal = None;
+                self.apply_session_action(action);
+            } else if matches!(modal, Modal::Quit(_))
+                && let Some((action, _)) = ui::quit_buttons(area)
+                    .into_iter()
+                    .find(|(_, button)| button.contains(position))
+            {
+                self.modal = None;
+                return action == QuitAction::Close;
+            }
+            return false;
+        }
+
+        if ui::exit_button(area).contains(position) {
+            return self.request_quit();
+        }
+        let layout = ui::Layout::new(area, self.focus);
+        if let Some((pane, session)) = layout.shell.zip(self.active())
+            && ui::shell_close_button(pane, session.name)
+                .is_some_and(|button| button.contains(position))
+        {
+            self.modal = Some(Modal::Session(SessionAction::Minimize));
+            return false;
+        }
+
+        let Some(body) = layout.history.map(ui::pane_body) else {
+            return false;
+        };
+        let Some(path) = ui::history_hit(self, body, list, position).cloned() else {
+            return false;
+        };
+        self.selected = Some(path);
+        self.focus = Focus::History;
+        self.status = None;
+        false
+    }
+
+    fn apply_session_action(&mut self, action: SessionAction) {
+        match action {
+            SessionAction::Cancel => return,
+            SessionAction::Close => {
+                if let Some(session) = self.active() {
+                    session.close();
+                }
+            }
+            SessionAction::Minimize => {}
+        }
+        self.selected = self.current.take();
+        self.focus = Focus::History;
+        self.status =
+            (action == SessionAction::Minimize).then(|| "会话已最小化，按 Enter 恢复".into());
     }
 
     fn resize(&self, area: Rect) {
         let layout = ui::Layout::new(area, self.focus);
         if let Some((session, pane)) = self.active().zip(layout.shell) {
-            session.resize(ui::shell_body(pane));
+            let body = ui::pane_body(pane);
+            if !body.is_empty() {
+                session.resize(body);
+            }
         }
     }
 
@@ -150,6 +339,9 @@ impl App {
                     if self.current.as_ref() == Some(&path) {
                         self.current = None;
                         self.focus = Focus::History;
+                        if matches!(self.modal, Some(Modal::Session(_))) {
+                            self.modal = None;
+                        }
                         if let Ok(code) = &result {
                             self.status = Some(format!("PowerShell 已退出 ({})", code.exit_code()));
                         }
@@ -189,8 +381,9 @@ impl App {
         let pane = ui::Layout::new(area, Focus::Shell)
             .shell
             .unwrap_or_default();
-        let body = ui::shell_body(pane);
+        let body = ui::pane_body(pane);
         if let Some(session) = self.sessions.get_mut(&path) {
+            anyhow::ensure!(!session.closing(), "PowerShell 正在关闭，请稍后再打开");
             session.resize(body);
             session.remember |= remember;
             if remember && session.ready {
@@ -217,7 +410,9 @@ impl App {
         if let Some(modal) = self.modal.take() {
             match (modal, key.code) {
                 (_, KeyCode::Esc) => {}
-                (Modal::Quit, KeyCode::Enter) if key.kind == KeyEventKind::Press => return true,
+                (Modal::Quit(action), KeyCode::Enter) if key.kind == KeyEventKind::Press => {
+                    return action == QuitAction::Close;
+                }
                 (Modal::Path(mut field), KeyCode::Enter) if key.kind == KeyEventKind::Press => {
                     self.status = None;
                     if let Err(error) = self.open(Path::new(field.value()), area, true) {
@@ -229,7 +424,29 @@ impl App {
                     field.edit(key);
                     self.modal = Some(Modal::Path(field));
                 }
-                (Modal::Quit, _) => self.modal = Some(Modal::Quit),
+                (Modal::Session(action), KeyCode::Enter) if key.kind == KeyEventKind::Press => {
+                    self.apply_session_action(action);
+                }
+                (Modal::Session(action), code) => {
+                    let action = match code {
+                        KeyCode::Left | KeyCode::Up | KeyCode::BackTab => action.shift(2),
+                        KeyCode::Right | KeyCode::Down | KeyCode::Tab => action.shift(1),
+                        _ => action,
+                    };
+                    self.modal = Some(Modal::Session(action));
+                }
+                (Modal::Quit(action), code) => {
+                    let action = match code {
+                        KeyCode::Left
+                        | KeyCode::Up
+                        | KeyCode::Right
+                        | KeyCode::Down
+                        | KeyCode::Tab
+                        | KeyCode::BackTab => action.toggle(),
+                        _ => action,
+                    };
+                    self.modal = Some(Modal::Quit(action));
+                }
             }
             return false;
         }
@@ -240,7 +457,6 @@ impl App {
                     Focus::History => Focus::Shell,
                     Focus::Shell => Focus::History,
                 };
-                self.resize(area);
             }
             return false;
         }
@@ -288,11 +504,11 @@ impl App {
             KeyCode::Char('a') if key.modifiers.is_empty() => {
                 self.modal = Some(Modal::Path(PathInput::default()))
             }
+            KeyCode::Char('x') if key.modifiers.is_empty() && self.active().is_some() => {
+                self.modal = Some(Modal::Session(SessionAction::Minimize));
+            }
             KeyCode::Char('q') if key.modifiers.is_empty() => {
-                if self.sessions.is_empty() {
-                    return true;
-                }
-                self.modal = Some(Modal::Quit);
+                return self.request_quit();
             }
             _ => {}
         }
