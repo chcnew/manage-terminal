@@ -429,3 +429,57 @@ fn hovering_reveals_a_long_path_and_scrolls_it_in_a_narrow_window() {
     tui.send("q");
     tui.exited();
 }
+
+#[test]
+fn double_click_opens_history_and_the_sidebar_toggle_keeps_live_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("manage-terminal");
+    fs::create_dir(&store).unwrap();
+    for directory in ["目录 甲", "目录 乙"] {
+        fs::create_dir(root.path().join(directory)).unwrap();
+    }
+    let second = root.path().join("目录 乙");
+    fs::write(
+        store.join("history.json"),
+        serde_json::to_vec(&[second]).unwrap(),
+    )
+    .unwrap();
+
+    let mut tui = Tui::start(root.path(), Some("目录 甲"));
+    tui.expect("目录 甲>");
+    tui.send("$memo = 'kept-' + 'session'\r");
+    tui.click(5, 3);
+    tui.expect("Del 删除");
+    tui.expect("目录 甲>"); // A single click leaves the current PowerShell visible.
+    tui.click(5, 2);
+    tui.click(5, 3);
+    tui.click(5, 3);
+    tui.expect("目录 乙>");
+
+    tui.click(5, 3);
+    tui.click(5, 3);
+    tui.expect("目录 甲>");
+    tui.send("\x1b[17;5~"); // Ctrl+F6
+    tui.expect("Ctrl+F6 显示目录");
+    tui.send("for ($i = 0; $i -lt 100 -and $Host.UI.RawUI.WindowSize.Width -ne 118; $i++) { Start-Sleep -Milliseconds 20 }; \"$($Host.UI.RawUI.WindowSize.Width)-$memo\"\r");
+    tui.expect("118-kept-session");
+
+    tui.click(106, 30);
+    tui.expect("Ctrl+F6 隐藏目录");
+    tui.expect("最近目录");
+    tui.send("for ($i = 0; $i -lt 100 -and $Host.UI.RawUI.WindowSize.Width -ne 82; $i++) { Start-Sleep -Milliseconds 20 }; \"$($Host.UI.RawUI.WindowSize.Width)-$memo\"\r");
+    tui.expect("82-kept-session");
+
+    tui.resize(60, 20);
+    tui.expect("显示目录");
+    tui.click(48, 20);
+    tui.expect("最近目录");
+    tui.send("\x1b[17;5~"); // The shortcut also works with the sidebar focused.
+    tui.expect("显示目录");
+    tui.send("\x1b[17~"); // F6 can also return to the hidden history.
+    tui.expect("最近目录");
+    tui.send("q");
+    tui.expect("关闭程序会结束 2 个 PowerShell 会话");
+    tui.send("\x1b[A\r");
+    tui.exited();
+}

@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -22,6 +22,8 @@ use crate::{
     session::{self, Session},
     ui,
 };
+
+const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -67,6 +69,8 @@ impl SessionAction {
 
 pub struct App {
     store: History,
+    last_directory_click: Option<(PathBuf, u16, Instant)>,
+    pub sidebar_hidden: bool,
     pub history: Vec<PathBuf>,
     pub sessions: BTreeMap<PathBuf, Session>,
     pub selected: Option<PathBuf>,
@@ -85,6 +89,8 @@ impl App {
         };
         Self {
             store,
+            last_directory_click: None,
+            sidebar_hidden: false,
             selected: history.first().cloned(),
             history,
             sessions: BTreeMap::new(),
@@ -110,6 +116,19 @@ impl App {
         self.current
             .as_ref()
             .and_then(|path| self.sessions.get(path))
+    }
+
+    pub fn layout(&self, area: Rect) -> ui::Layout {
+        ui::Layout::new(area, self.focus, self.sidebar_hidden)
+    }
+
+    fn toggle_sidebar(&mut self, area: Rect) {
+        self.sidebar_hidden = self.layout(area).history.is_some();
+        if self.sidebar_hidden {
+            self.focus = Focus::Shell;
+        } else if self.active().is_none() || self.layout(area).history.is_none() {
+            self.focus = Focus::History;
+        }
     }
 
     pub fn running_session_count(&self) -> usize {
@@ -174,6 +193,7 @@ impl App {
                         && key.kind != KeyEventKind::Release =>
                 {
                     if key.kind == KeyEventKind::Press {
+                        self.last_directory_click = None;
                         match mouse_capture.toggle() {
                             Ok(()) if mouse_capture.paused => {}
                             Ok(()) => {
@@ -192,14 +212,25 @@ impl App {
                         return Ok(());
                     }
                 }
-                Event::Paste(text) => self.paste(text),
+                Event::Paste(text) => {
+                    self.last_directory_click = None;
+                    self.paste(text);
+                }
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => {
                     let position = Position::new(mouse.column, mouse.row);
-                    let pane = ui::Layout::new(area, self.focus).history.filter(|pane| {
+                    let pane = self.layout(area).history.filter(|pane| {
                         self.modal.is_none()
                             && mouse.modifiers.is_empty()
                             && ui::pane_body(*pane).contains(position)
                     });
+                    if pane.is_none()
+                        || self
+                            .last_directory_click
+                            .as_ref()
+                            .is_some_and(|(_, row, _)| *row != position.y)
+                    {
+                        self.last_directory_click = None;
+                    }
                     if pane.is_none() || tooltip.as_ref().is_none_or(|tip| tip.row != position.y) {
                         tooltip = pane.and_then(|pane| {
                             ui::PathTooltip::new(&self, area, pane, &list, position)
@@ -214,6 +245,7 @@ impl App {
                             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                         ) =>
                 {
+                    self.last_directory_click = None;
                     if let Some(tip) = tooltip.as_mut().filter(|tip| tip.ready()) {
                         tip.scroll(if mouse.kind == MouseEventKind::ScrollUp {
                             -3
@@ -232,7 +264,12 @@ impl App {
                         return Ok(());
                     }
                 }
-                Event::Resize(..) | Event::FocusLost => {}
+                Event::Resize(..)
+                | Event::FocusLost
+                | Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(_) | MouseEventKind::Drag(_),
+                    ..
+                }) => self.last_directory_click = None,
                 _ => continue,
             }
             tooltip = None;
@@ -241,6 +278,7 @@ impl App {
     }
 
     fn click(&mut self, mouse: MouseEvent, area: Rect, list: &ListState) -> bool {
+        let previous = self.last_directory_click.take();
         let position = Position::new(mouse.column, mouse.row);
         if let Some(modal) = &self.modal {
             if matches!(modal, Modal::Session(_))
@@ -264,7 +302,11 @@ impl App {
         if ui::exit_button(area).contains(position) {
             return self.request_quit();
         }
-        let layout = ui::Layout::new(area, self.focus);
+        if ui::sidebar_button(area).contains(position) {
+            self.toggle_sidebar(area);
+            return false;
+        }
+        let layout = self.layout(area);
         if let Some((pane, session)) = layout.shell.zip(self.active())
             && ui::shell_close_button(pane, session.name)
                 .is_some_and(|button| button.contains(position))
@@ -279,10 +321,26 @@ impl App {
         let Some(path) = ui::history_hit(self, body, list, position).cloned() else {
             return false;
         };
-        self.selected = Some(path);
+        let now = Instant::now();
+        let double_click = previous.is_some_and(|(last_path, row, at)| {
+            last_path == path && row == mouse.row && now.duration_since(at) <= DOUBLE_CLICK_INTERVAL
+        });
+        self.selected = Some(path.clone());
         self.focus = Focus::History;
-        self.status = None;
+        if double_click {
+            self.open_history_path(&path, area);
+        } else {
+            self.status = None;
+            self.last_directory_click = Some((path, mouse.row, now));
+        }
         false
+    }
+
+    fn open_history_path(&mut self, path: &Path, area: Rect) {
+        self.status = None;
+        if let Err(error) = self.open(path, area, false) {
+            self.status = Some(format!("{error:#}"));
+        }
     }
 
     fn apply_session_action(&mut self, action: SessionAction) {
@@ -297,12 +355,13 @@ impl App {
         }
         self.selected = self.current.take();
         self.focus = Focus::History;
+        self.sidebar_hidden = false;
         self.status =
             (action == SessionAction::Minimize).then(|| "会话已最小化，按 Enter 恢复".into());
     }
 
     fn resize(&self, area: Rect) {
-        let layout = ui::Layout::new(area, self.focus);
+        let layout = self.layout(area);
         if let Some((session, pane)) = self.active().zip(layout.shell) {
             let body = ui::pane_body(pane);
             if !body.is_empty() {
@@ -339,6 +398,7 @@ impl App {
                     if self.current.as_ref() == Some(&path) {
                         self.current = None;
                         self.focus = Focus::History;
+                        self.sidebar_hidden = false;
                         if matches!(self.modal, Some(Modal::Session(_))) {
                             self.modal = None;
                         }
@@ -378,7 +438,7 @@ impl App {
             history::directory(path)?
         };
         let remember = explicit || self.history.contains(&path);
-        let pane = ui::Layout::new(area, Focus::Shell)
+        let pane = ui::Layout::new(area, Focus::Shell, self.sidebar_hidden)
             .shell
             .unwrap_or_default();
         let body = ui::pane_body(pane);
@@ -407,6 +467,7 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent, area: Rect) -> bool {
+        self.last_directory_click = None;
         if let Some(modal) = self.modal.take() {
             match (modal, key.code) {
                 (_, KeyCode::Esc) => {}
@@ -451,12 +512,19 @@ impl App {
             return false;
         }
 
-        if key.code == KeyCode::F(6) && key.modifiers.is_empty() {
-            if key.kind == KeyEventKind::Press && self.active().is_some() {
-                self.focus = match self.focus {
-                    Focus::History => Focus::Shell,
-                    Focus::Shell => Focus::History,
-                };
+        if key.code == KeyCode::F(6)
+            && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::CONTROL)
+        {
+            if key.kind == KeyEventKind::Press {
+                if key.modifiers == KeyModifiers::CONTROL {
+                    self.toggle_sidebar(area);
+                } else if self.sidebar_hidden || self.active().is_some() {
+                    self.sidebar_hidden = false;
+                    self.focus = match self.focus {
+                        Focus::History => Focus::Shell,
+                        Focus::Shell => Focus::History,
+                    };
+                }
             }
             return false;
         }
@@ -478,10 +546,7 @@ impl App {
             _ if key.kind != KeyEventKind::Press => {}
             KeyCode::Enter => {
                 if let Some(path) = self.selected.clone() {
-                    self.status = None;
-                    if let Err(error) = self.open(&path, area, false) {
-                        self.status = Some(format!("{error:#}"));
-                    }
+                    self.open_history_path(&path, area);
                 }
             }
             KeyCode::Delete => {

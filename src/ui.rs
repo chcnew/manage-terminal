@@ -20,6 +20,7 @@ const ACCENT: Color = Color::LightCyan;
 const SECONDARY: Color = Color::Gray;
 const ERROR: Color = Color::LightYellow;
 const BUTTON: Color = Color::Rgb(48, 59, 72);
+const SIDEBAR_BUTTON_WITH_SHORTCUT: u16 = 18;
 
 pub struct Layout {
     pub history: Option<Rect>,
@@ -29,7 +30,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn new(area: Rect, focus: Focus) -> Self {
+    pub fn new(area: Rect, focus: Focus, sidebar_hidden: bool) -> Self {
         let footer_height = area.height.min(2);
         let content = Rect::new(area.x, area.y, area.width, area.height - footer_height);
         let bottom = content.bottom();
@@ -40,7 +41,9 @@ impl Layout {
             area.width,
             u16::from(footer_height > 0),
         );
-        let (history, shell) = if content.width >= 80 && content.height >= 8 {
+        let (history, shell) = if sidebar_hidden {
+            (None, Some(content))
+        } else if content.width >= 80 && content.height >= 8 {
             let side = (content.width / 10 * 3).clamp(25, 42);
             (
                 Some(Rect::new(content.x, content.y, side, content.height)),
@@ -78,6 +81,19 @@ pub fn exit_button(area: Rect) -> Rect {
         width,
         u16::from(area.height > 0),
     )
+}
+
+pub fn sidebar_button(area: Rect) -> Rect {
+    let exit = exit_button(area);
+    let remaining = exit.x - area.x;
+    let width = if area.width >= 68 {
+        SIDEBAR_BUTTON_WITH_SHORTCUT
+    } else if remaining >= 4 {
+        remaining.min(10)
+    } else {
+        0
+    };
+    Rect::new(exit.x - width, exit.y, width, exit.height)
 }
 
 pub fn shell_close_button(pane: Rect, title: &str) -> Option<Rect> {
@@ -237,7 +253,7 @@ pub fn draw(
     tooltip: Option<&PathTooltip>,
 ) {
     let area = frame.area();
-    let layout = Layout::new(area, app.focus);
+    let layout = app.layout(area);
     if let Some(history) = layout.history {
         let panel = panel("最近目录", app.focus == Focus::History);
         let inner = panel.inner(history);
@@ -298,16 +314,25 @@ pub fn draw(
     }
     let shortcuts = match (app.focus, area.width < 60) {
         (Focus::History, true) => "点击/↑↓ Enter a Del F6",
-        (Focus::History, false) => "点击/↑↓  Enter 打开  a 添加  Del 删除  F6 切换",
+        (Focus::History, false) => "点击/↑↓  Enter 打开  a 添加  Del 删除  F6 切换  双击打开",
         (Focus::Shell, true) => "F6 目录  Shift+PgUp/PgDn",
         (Focus::Shell, false) => "F6 目录  Shift+PgUp/PgDn 翻页  exit 关闭会话",
     };
     let exit = exit_button(area);
+    let sidebar = sidebar_button(area);
     let hints = Rect {
-        width: layout.shortcuts.width.saturating_sub(exit.width),
+        width: sidebar.x - area.x,
         ..layout.shortcuts
     };
     frame.render_widget(Paragraph::new(shortcuts).fg(SECONDARY), hints);
+    let sidebar_label = match (sidebar.width, layout.history.is_some()) {
+        (SIDEBAR_BUTTON_WITH_SHORTCUT, true) => " Ctrl+F6 隐藏目录 ",
+        (SIDEBAR_BUTTON_WITH_SHORTCUT, false) => " Ctrl+F6 显示目录 ",
+        (10, true) => " 隐藏目录 ",
+        (10, false) => " 显示目录 ",
+        _ => "目录",
+    };
+    frame.render_widget(Paragraph::new(sidebar_label).fg(ACCENT).bg(BUTTON), sidebar);
     let label = if app.focus == Focus::History && exit.width == 8 {
         " q 退出 "
     } else {
@@ -341,10 +366,12 @@ fn draw_shell(frame: &mut Frame, app: &App, pane: Rect, tooltip_shown: bool) {
         );
     }
     let Some(session) = active else {
-        frame.render_widget(
-            Paragraph::new("选择目录后按 Enter 打开").fg(SECONDARY),
-            area,
-        );
+        let hint = if app.sidebar_hidden {
+            "按 Ctrl+F6 显示目录"
+        } else {
+            "选择目录后按 Enter 打开"
+        };
+        frame.render_widget(Paragraph::new(hint).fg(SECONDARY), area);
         return;
     };
     if !session.ready {
