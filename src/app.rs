@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -24,7 +25,6 @@ use crate::{
 };
 
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
-const DOUBLE_ESCAPE_INTERVAL: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -83,10 +83,52 @@ impl Row {
     }
 }
 
+pub struct ShellSelection {
+    area: Rect,
+    anchor: Position,
+    end: Option<Position>,
+    dragging: bool,
+}
+
+impl ShellSelection {
+    pub fn cells(&self, screen: &vt100::Screen, area: Rect) -> Option<RangeInclusive<(u16, u16)>> {
+        let (rows, cols) = screen.size();
+        if area != self.area || (rows.get(), cols.get()) != (area.height, area.width) {
+            return None;
+        }
+        let end = self.end?;
+        let anchor = (self.anchor.y - area.y, self.anchor.x - area.x);
+        let end = (end.y - area.y, end.x - area.x);
+        let ((start_row, mut start_col), (end_row, mut end_col)) =
+            (anchor.min(end), anchor.max(end));
+        if screen
+            .cell(start_row, start_col)
+            .is_some_and(vt100::Cell::is_wide_continuation)
+        {
+            start_col = start_col.saturating_sub(1);
+        }
+        if end_col + 1 < area.width
+            && screen
+                .cell(end_row, end_col)
+                .is_some_and(vt100::Cell::is_wide)
+        {
+            end_col += 1;
+        }
+        Some((start_row, start_col)..=(end_row, end_col))
+    }
+
+    fn text(&self, screen: &vt100::Screen, area: Rect) -> Option<String> {
+        let cells = self.cells(screen, area)?;
+        let &(start_row, start_col) = cells.start();
+        let &(end_row, end_col) = cells.end();
+        Some(screen.contents_between(start_row, start_col, end_row, end_col + 1))
+    }
+}
+
 pub struct App {
     store: History,
     last_directory_click: Option<(PathBuf, u16, Instant)>,
-    pending_shell_escape: Option<Instant>,
+    pub shell_selection: Option<ShellSelection>,
     pub sidebar_hidden: bool,
     pub history: Vec<PathBuf>,
     pub sessions: BTreeMap<PathBuf, Vec<Session>>,
@@ -108,7 +150,7 @@ impl App {
         Self {
             store,
             last_directory_click: None,
-            pending_shell_escape: None,
+            shell_selection: None,
             sidebar_hidden: false,
             selected: history.first().cloned().map(Row::Directory),
             history,
@@ -192,17 +234,9 @@ impl App {
         let mut list = ListState::default();
         let mut tooltip: Option<ui::PathTooltip> = None;
         let mut tooltip_shown = false;
-        let mut escape_held = false;
         loop {
             if self.update_sessions() {
                 tooltip = None;
-                redraw = true;
-            }
-            if self
-                .pending_shell_escape
-                .is_some_and(|at| at.elapsed() >= DOUBLE_ESCAPE_INTERVAL)
-            {
-                self.flush_shell_escape();
                 redraw = true;
             }
             let visible_tooltip = tooltip.as_ref().filter(|tip| tip.ready());
@@ -223,19 +257,6 @@ impl App {
                 continue;
             }
             let input = event::read()?;
-            // Windows reports auto-repeat as Press, so track Escape until key-up.
-            if let Event::Key(key) = input
-                && key.code == KeyCode::Esc
-            {
-                if key.kind == KeyEventKind::Release {
-                    escape_held = false;
-                } else if key.modifiers.is_empty() {
-                    if key.kind == KeyEventKind::Repeat || (cfg!(windows) && escape_held) {
-                        continue;
-                    }
-                    escape_held = true;
-                }
-            }
             match input {
                 Event::Key(key)
                     if key.code == KeyCode::F(7)
@@ -244,7 +265,7 @@ impl App {
                 {
                     if key.kind == KeyEventKind::Press {
                         self.last_directory_click = None;
-                        self.flush_shell_escape();
+                        self.shell_selection = None;
                         match mouse_capture.toggle() {
                             Ok(()) if mouse_capture.paused => {}
                             Ok(()) => {
@@ -258,9 +279,8 @@ impl App {
                     }
                 }
                 Event::FocusLost => {
-                    escape_held = false;
                     self.last_directory_click = None;
-                    self.flush_shell_escape();
+                    self.shell_selection = None;
                 }
                 _ if mouse_capture.paused => continue,
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -270,7 +290,7 @@ impl App {
                 }
                 Event::Paste(text) => {
                     self.last_directory_click = None;
-                    self.flush_shell_escape();
+                    self.shell_selection = None;
                     self.paste(text);
                 }
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => {
@@ -317,18 +337,33 @@ impl App {
                     if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                         && mouse.modifiers.is_empty() =>
                 {
-                    self.flush_shell_escape();
                     if self.click(mouse, area, &list) {
                         return Ok(());
                     }
                 }
-                Event::Resize(..) => self.last_directory_click = None,
+                Event::Mouse(mouse)
+                    if matches!(
+                        mouse.kind,
+                        MouseEventKind::Drag(MouseButton::Left)
+                            | MouseEventKind::Up(MouseButton::Left)
+                    ) =>
+                {
+                    if mouse.kind == MouseEventKind::Drag(MouseButton::Left) {
+                        self.last_directory_click = None;
+                    }
+                    if !self.extend_shell_selection(mouse) {
+                        continue;
+                    }
+                }
+                Event::Resize(..) => {
+                    self.last_directory_click = None;
+                    self.shell_selection = None;
+                }
                 Event::Mouse(MouseEvent {
                     kind: MouseEventKind::Down(_) | MouseEventKind::Drag(_),
                     ..
                 }) => {
                     self.last_directory_click = None;
-                    self.flush_shell_escape();
                 }
                 _ => continue,
             }
@@ -339,6 +374,7 @@ impl App {
 
     fn click(&mut self, mouse: MouseEvent, area: Rect, list: &ListState) -> bool {
         let previous = self.last_directory_click.take();
+        self.shell_selection = None;
         let position = Position::new(mouse.column, mouse.row);
         if let Some(modal) = &self.modal {
             if matches!(modal, Modal::Session(_))
@@ -372,6 +408,20 @@ impl App {
                 .is_some_and(|button| button.contains(position))
         {
             self.open_session_actions();
+            return false;
+        }
+
+        if let Some(body) = layout.shell.map(ui::pane_body)
+            && body.contains(position)
+            && self.active().is_some_and(|session| session.ready)
+        {
+            self.focus = Focus::Shell;
+            self.shell_selection = Some(ShellSelection {
+                area: body,
+                anchor: position,
+                end: None,
+                dragging: true,
+            });
             return false;
         }
 
@@ -410,6 +460,31 @@ impl App {
             self.last_directory_click = Some((path, mouse.row, now));
         }
         false
+    }
+
+    fn extend_shell_selection(&mut self, mouse: MouseEvent) -> bool {
+        let Some(selection) = self
+            .shell_selection
+            .as_mut()
+            .filter(|selection| selection.dragging)
+        else {
+            return false;
+        };
+        let area = selection.area;
+        let position = Position::new(
+            mouse.column.clamp(area.x, area.right() - 1),
+            mouse.row.clamp(area.y, area.bottom() - 1),
+        );
+        if position != selection.anchor || selection.end.is_some() {
+            selection.end = Some(position);
+        }
+        if mouse.kind == MouseEventKind::Up(MouseButton::Left) {
+            selection.dragging = false;
+            if selection.end.is_none() {
+                self.shell_selection = None;
+            }
+        }
+        true
     }
 
     fn open_history_path(&mut self, path: &Path, area: Rect) {
@@ -500,7 +575,7 @@ impl App {
                         self.selected = Some(row);
                     }
                     if was_current {
-                        self.pending_shell_escape = None;
+                        self.shell_selection = None;
                         if remaining == 0 {
                             self.current = None;
                             self.focus = Focus::History;
@@ -681,26 +756,24 @@ impl App {
 
     fn key(&mut self, key: KeyEvent, area: Rect) -> bool {
         self.last_directory_click = None;
-        if key.code == KeyCode::Esc
-            && key.modifiers.is_empty()
+        if matches!(key.code, KeyCode::Char('c' | 'C'))
+            && (key.modifiers == KeyModifiers::CONTROL
+                || key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT))
+            && self.copy_shell_selection(area)
+        {
+            return false;
+        }
+        self.shell_selection = None;
+        if key.code == KeyCode::F(8)
+            && key.modifiers == KeyModifiers::CONTROL
             && self.modal.is_none()
             && self.focus == Focus::Shell
-            && self.active().is_some_and(|session| !session.closing())
         {
-            let now = Instant::now();
-            if self
-                .pending_shell_escape
-                .is_some_and(|at| now.duration_since(at) < DOUBLE_ESCAPE_INTERVAL)
-            {
-                self.pending_shell_escape = None;
+            if key.kind == KeyEventKind::Press {
                 self.open_session_actions();
-            } else {
-                self.flush_shell_escape();
-                self.pending_shell_escape = Some(now);
             }
             return false;
         }
-        self.flush_shell_escape();
         if let Some(modal) = self.modal.take() {
             match (modal, key.code) {
                 (_, KeyCode::Esc) => {}
@@ -900,10 +973,27 @@ impl App {
         false
     }
 
-    fn flush_shell_escape(&mut self) {
-        if self.pending_shell_escape.take().is_some() {
-            self.shell_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    fn copy_shell_selection(&mut self, area: Rect) -> bool {
+        let (Some(selection), Some(session), Some(pane)) = (
+            &self.shell_selection,
+            self.active(),
+            self.layout(area).shell,
+        ) else {
+            return false;
+        };
+        let Some(text) = session.screen(|screen| selection.text(screen, ui::pane_body(pane)))
+        else {
+            return false;
+        };
+        if !text.is_empty() {
+            self.status = Some(
+                match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+                    Ok(()) => "已复制到剪贴板".into(),
+                    Err(error) => format!("无法复制到剪贴板  {error}"),
+                },
+            );
         }
+        true
     }
 
     fn shell_key(&mut self, key: KeyEvent) {
@@ -950,5 +1040,38 @@ impl Drop for App {
         for session in std::mem::take(&mut self.sessions).into_values().flatten() {
             session.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU16;
+
+    use super::*;
+
+    #[test]
+    fn shell_selection_preserves_wide_text_and_logical_line_breaks() {
+        let area = Rect::new(30, 1, 6, 4);
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(area.height).unwrap(),
+            NonZeroU16::new(area.width).unwrap(),
+            0,
+        );
+        parser.process("a中文bcd\r\n下z".as_bytes());
+        let selection = ShellSelection {
+            area,
+            anchor: Position::new(area.x, area.y + 2),
+            end: Some(Position::new(area.x + 2, area.y)),
+            dragging: false,
+        };
+
+        assert_eq!(
+            selection.cells(parser.screen(), area),
+            Some((0, 1)..=(2, 1))
+        );
+        assert_eq!(
+            selection.text(parser.screen(), area).as_deref(),
+            Some("中文bcd\n下")
+        );
     }
 }

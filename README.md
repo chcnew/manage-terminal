@@ -31,18 +31,19 @@
 | 目录列表 | `Del` | 删除历史项。正在运行的会话显示「仅本次」，直到会话退出 |
 | 两侧 | 点击右下角「退出」，或在目录列表按 `q` | 有运行中的会话时选择「关闭」或「取消」，默认选中「取消」 |
 | PowerShell | `Shift+PgUp` / `Shift+PgDn` | 翻阅输出 |
-| PowerShell | 快速连按两次 `Esc`，或点击标题旁的 `[X]` | 打开会话菜单，可关闭、取消或最小化 |
+| PowerShell | 拖选文字后按 `Ctrl+C` | 复制到系统剪贴板 |
+| PowerShell | `Ctrl+F8`，或点击标题旁的 `[X]` | 打开会话菜单，可关闭、取消或最小化 |
 | PowerShell | `exit` | 关闭当前终端。目录里还有其他终端时自动切到相邻终端，全部退出后回到列表 |
 
 同一目录可以开多个终端：`n` 或 `Ctrl+Shift+T` 新建。点击目录行的 `+` 展开、点击 `-` 收起，`>` 标记当前选中的行。同目录第二个终端创建时自动展开。展开后每个终端是一行，点击或选中按 `Enter` 直接切换，当前终端带 `*` 标记。收起时目录行显示「运行中×N」。
 
 终端可以命名：在终端行按 `r`，或在 PowerShell 里按 `F2`，输入名字后 `Enter` 确认，留空恢复默认「终端 N」。名字显示在左侧终端行和 PowerShell 标题上；多个终端时标题附带「2/3」这样的编号。终端行按 `Del` 或 `x` 打开关闭/最小化弹窗。
 
-在 PowerShell 中两次 `Esc` 的间隔小于 350 毫秒时，会打开与 `[X]` 相同的会话菜单。单按 `Esc` 会在短暂等待后传给 PowerShell。菜单默认选中「最小化」，会话会在后台继续运行，从左侧选中对应目录并按 `Enter` 即可恢复。也可在目录列表按 `x` 打开同一个弹窗。
+右侧终端收到每次 `Esc`，包括快速连按。按 `Ctrl+F8` 或点击 `[X]` 打开会话菜单，默认选中「最小化」。最小化的会话继续在后台运行，从左侧选中对应目录并按 `Enter` 即可恢复。也可在目录列表按 `x` 打开同一个弹窗。
 
 通过右下角「退出」或在目录列表按 `q`，程序会检查包括最小化在内的会话。退出弹窗里的「关闭」会结束这些会话。Windows Terminal 窗口或标签页自带的关闭按钮由宿主管理，宿主关闭时会结束其中的程序和会话。[Windows ConPTY 的关闭行为](https://learn.microsoft.com/en-us/windows/console/closepseudoconsole)
 
-在 Windows Terminal 中，按住 `Shift` 拖动鼠标可以选取终端文本。
+在右侧终端直接拖选文字，按 `Ctrl+C` 复制。没有选区时，`Ctrl+C` 传给右侧终端。按住 `Shift` 拖动可使用 Windows Terminal 的原生选区。
 
 在 Windows Terminal 中，`Ctrl` + `+` 放大字号，`Ctrl` + `-` 缩小，`Ctrl` + `0` 恢复默认字号。要用滚轮调整，先按 `Ctrl+F7` 进入字号调整模式，再按住 `Ctrl` 滚动。调好后再按 `Ctrl+F7` 返回管理界面，PowerShell 会话会在后台继续运行。[Windows Terminal 快捷键](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/actions#adjust-font-size) · [滚轮设置](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/interaction#adjust-terminal-font-size-by-scrolling-while-holding-the-ctrl-key)
 

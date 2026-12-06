@@ -54,7 +54,7 @@ fn main() -> Result<()> {
         .is_some_and(|arg| arg == "-h" || arg == "--help")
     {
         println!(
-            "用法  manage-terminal [目录路径]\n\n双击左侧目录可打开 PowerShell。按 a 添加目录，n 或 Ctrl+Shift+T 同目录新建终端；空格或点击 + / - 展开或收起目录，点击终端行切换；r 或 F2 命名终端；F6 切换焦点，Ctrl+F6 显示或隐藏目录栏。\n在 PowerShell 中快速连按两次 Esc 打开会话菜单。"
+            "用法  manage-terminal [目录路径]\n\n双击左侧目录可打开 PowerShell。按 a 添加目录，n 或 Ctrl+Shift+T 同目录新建终端；空格或点击 + / - 展开或收起目录，点击终端行切换；r 或 F2 命名终端；F6 切换焦点，Ctrl+F6 显示或隐藏目录栏。\n在右侧拖选文字后按 Ctrl+C 复制，按 Ctrl+F8 打开会话菜单。"
         );
         return Ok(());
     }

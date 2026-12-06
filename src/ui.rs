@@ -1,4 +1,5 @@
 use std::{
+    ops::RangeInclusive,
     path::Path,
     time::{Duration, Instant},
 };
@@ -396,10 +397,18 @@ pub fn draw(
         Focus::History if hints.width < 39 => "点击/↑↓ Enter a Del F6",
         Focus::History if hints.width < 67 => "Enter 打开  Del 删除  F6 切换  n 新终端",
         Focus::History => "点击/↑↓  Enter 打开  空格 展开  n 新终端  r 命名  Del 删除  F6 切换",
-        Focus::Shell if hints.width < 36 => "F6 目录  Esc×2 菜单",
-        Focus::Shell if hints.width < 50 => "F6 目录  Esc×2 菜单  Shift+PgUp/PgDn",
-        Focus::Shell if hints.width < 61 => "F6 目录  Esc×2 菜单  Shift+PgUp/PgDn 翻页  F2 命名",
-        Focus::Shell => "F6 目录  Esc×2 菜单  Shift+PgUp/PgDn 翻页  F2 命名  exit 关闭",
+        Focus::Shell if hints.width < 30 => "Ctrl+F8 菜单  F6 目录",
+        Focus::Shell if hints.width < 39 => "Ctrl+F8 菜单  拖选 Ctrl+C 复制",
+        Focus::Shell if hints.width < 61 => "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录",
+        Focus::Shell if hints.width < 70 => {
+            "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录  Shift+PgUp/PgDn 翻页"
+        }
+        Focus::Shell if hints.width < 81 => {
+            "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录  Shift+PgUp/PgDn 翻页  F2 命名"
+        }
+        Focus::Shell => {
+            "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录  Shift+PgUp/PgDn 翻页  F2 命名  exit 关闭"
+        }
     };
     frame.render_widget(Paragraph::new(shortcuts).fg(SECONDARY), hints);
     let sidebar_label = match (sidebar.width, layout.history.is_some()) {
@@ -459,7 +468,11 @@ fn draw_shell(frame: &mut Frame, app: &App, pane: Rect, tooltip_shown: bool) {
         return;
     }
     session.screen(|screen| {
-        frame.render_widget(ShellScreen(screen), area);
+        let selection = app
+            .shell_selection
+            .as_ref()
+            .and_then(|selection| selection.cells(screen, area));
+        frame.render_widget(ShellScreen { screen, selection }, area);
         if focused
             && !tooltip_shown
             && app.modal.is_none()
@@ -474,15 +487,22 @@ fn draw_shell(frame: &mut Frame, app: &App, pane: Rect, tooltip_shown: bool) {
     });
 }
 
-struct ShellScreen<'a>(&'a vt100::Screen);
+struct ShellScreen<'a> {
+    screen: &'a vt100::Screen,
+    selection: Option<RangeInclusive<(u16, u16)>>,
+}
 
 impl Widget for ShellScreen<'_> {
     fn render(self, area: Rect, buffer: &mut Buffer) {
         for y in 0..area.height {
             for x in 0..area.width {
-                let Some(source) = self.0.cell(y, x) else {
+                let Some(source) = self.screen.cell(y, x) else {
                     continue;
                 };
+                let selected = self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|cells| cells.contains(&(y, x)));
                 let target = &mut buffer[(area.x + x, area.y + y)];
                 if source.has_contents() && !(source.is_wide() && x + 1 == area.width) {
                     target.set_symbol(source.contents());
@@ -495,7 +515,7 @@ impl Widget for ShellScreen<'_> {
                     (source.dim(), Modifier::DIM),
                     (source.italic(), Modifier::ITALIC),
                     (source.underline(), Modifier::UNDERLINED),
-                    (source.inverse(), Modifier::REVERSED),
+                    (source.inverse() ^ selected, Modifier::REVERSED),
                 ] {
                     if enabled {
                         style = style.add_modifier(modifier);

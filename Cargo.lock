@@ -450,25 +450,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "manage-terminal"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arboard",
- "crossterm",
- "dunce",
- "portable-pty",
- "ratatui",
- "serde_json",
- "tempfile",
- "unicode-segmentation",
- "unicode-width",
- "vt100",
- "windows-sys",
- "winresource",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -484,6 +465,25 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys",
+]
+
+[[package]]
+name = "mt"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "crossterm",
+ "dunce",
+ "portable-pty",
+ "ratatui",
+ "serde_json",
+ "tempfile",
+ "unicode-segmentation",
+ "unicode-width",
+ "vt100",
+ "windows-sys",
+ "winresource",
 ]
 
 [[package]]

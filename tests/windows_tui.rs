@@ -24,7 +24,8 @@ impl Tui {
     fn start(root: &Path, initial: Option<&str>) -> Self {
         let size = Self::size(120, 30);
         let pair = native_pty_system().openpty(size).unwrap();
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_manage-terminal"));
+        let mut command =
+            CommandBuilder::new(env!(concat!("CARGO_BIN_EXE_", env!("CARGO_PKG_NAME"))));
         command.cwd(root);
         command.env("LOCALAPPDATA", root);
         // Exercise the built-in PowerShell consistently across test machines.
@@ -303,13 +304,16 @@ fn title_button_can_cancel_minimize_and_close_the_current_shell() {
     let mut tui = Tui::start(root.path(), Some("."));
     tui.expect("PS ");
     tui.expect("Windows PowerShell [X]");
-    tui.expect("Esc×2 菜单");
+    tui.expect("Ctrl+F8 菜单");
     tui.send(
-        "$key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown'); 'key-' + $key.VirtualKeyCode\r",
+        "1..2 | % { $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown'); \"key-$($key.VirtualKeyCode)-$_\" }\r",
     );
-    tui.expect("$key.VirtualKeyCode");
+    tui.expect("VirtualKeyCode");
     tui.send("\x1b");
-    tui.expect("key-27"); // A single Esc reaches PowerShell after the shortcut window.
+    thread::sleep(Duration::from_millis(60));
+    tui.send("\x1b");
+    tui.expect("key-27-1");
+    tui.expect("key-27-2");
     tui.send("$memo = 'original-' + 'session'; $memo\r");
     tui.expect("original-session");
 
@@ -323,18 +327,14 @@ fn title_button_can_cancel_minimize_and_close_the_current_shell() {
 
     tui.send("'input-' + 'preserved'");
     tui.expect("'input-' + 'preserved'");
-    tui.send("\x1b");
-    thread::sleep(Duration::from_millis(60));
-    tui.send("\x1b");
+    tui.send("\x1b[19;5~"); // Ctrl+F8
     tui.expect("> 最小化");
     tui.send("\x1b"); // Cancel the menu and submit the original command line.
     tui.send("\r");
     tui.expect("input-preserved");
 
     tui.send("Start-Sleep -Milliseconds 700; 'background-' + 'finished'\r");
-    tui.send("\x1b");
-    thread::sleep(Duration::from_millis(60));
-    tui.send("\x1b");
+    tui.send("\x1b[19;5~");
     tui.expect("> 最小化");
     tui.send("\r");
     tui.expect("会话已最小化");
@@ -370,6 +370,57 @@ fn title_button_can_cancel_minimize_and_close_the_current_shell() {
     tui.expect("PS ");
     tui.send("if ($null -eq $memo) { 'fresh-' + 'session' }\r");
     tui.expect("fresh-session");
+    tui.send("exit\r");
+    tui.expect("PowerShell 已退出");
+    tui.send("q");
+    tui.exited();
+}
+
+#[test]
+fn shell_drag_highlights_output_and_click_clears_the_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = Tui::start(root.path(), Some("."));
+    tui.expect("PS ");
+    tui.send("Clear-Host; 'copy-' + 'target'\r");
+    tui.expect("copy-target");
+
+    // The 120-column viewport starts the shell body in column 38 (one-based).
+    let column = 37;
+    let row = tui
+        .screen
+        .lock()
+        .unwrap()
+        .screen()
+        .rows(column, 82)
+        .position(|line| line.starts_with("copy-target"))
+        .unwrap() as u16;
+    let mouse_row = row + 1;
+    tui.send(&format!(
+        "\x1b[<0;38;{mouse_row}M\x1b[<32;48;{mouse_row}M\x1b[<0;48;{mouse_row}m"
+    ));
+    let screen = tui.screen.clone();
+    let expect_selection = |selected| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let selection_matches = {
+                let screen = screen.lock().unwrap();
+                (column..column + 11)
+                    .all(|x| screen.screen().cell(row, x).unwrap().inverse() == selected)
+            };
+            if selection_matches {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "selection did not become {selected}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    expect_selection(true);
+    tui.click(38, mouse_row);
+    expect_selection(false);
+
     tui.send("exit\r");
     tui.expect("PowerShell 已退出");
     tui.send("q");
