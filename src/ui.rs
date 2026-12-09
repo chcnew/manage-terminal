@@ -131,18 +131,22 @@ pub fn shell_title(app: &App) -> String {
     }
 }
 
-pub fn history_hit(
-    app: &App,
-    body: Rect,
-    state: &ListState,
-    position: Position,
-) -> Option<Row> {
+pub fn history_hit(app: &App, pane: Rect, state: &ListState, position: Position) -> Option<Row> {
+    let body = history_rows_area(pane_body(pane), matches!(app.modal, Some(Modal::Search(_))));
     if !body.contains(position) {
         return None;
     }
-    app.rows()
-        .get(state.offset() + usize::from(position.y - body.y))
-        .cloned()
+    app.visible_rows()
+        .into_iter()
+        .nth(state.offset() + usize::from(position.y - body.y))
+}
+
+fn history_rows_area(mut body: Rect, searching: bool) -> Rect {
+    if searching && body.height > 0 {
+        body.y += 1;
+        body.height -= 1;
+    }
+    body
 }
 
 pub struct PathTooltip {
@@ -162,7 +166,7 @@ impl PathTooltip {
         position: Position,
     ) -> Option<Self> {
         let body = pane_body(history);
-        let Row::Directory(path) = history_hit(app, body, list, position)? else {
+        let Row::Directory(path) = history_hit(app, history, list, position)? else {
             return None;
         };
         let text = display_text(&path.to_string_lossy());
@@ -288,22 +292,54 @@ pub fn draw(
 ) {
     let area = frame.area();
     let layout = app.layout(area);
+    let search = match &app.modal {
+        Some(Modal::Search(search)) => Some(search),
+        _ => None,
+    };
+    let mut search_path = None;
     if let Some(history) = layout.history {
-        let panel = panel("最近目录", app.focus == Focus::History);
-        let inner = panel.inner(history);
-        frame.render_widget(panel, history);
-        let rows = app.rows();
-        if rows.is_empty() {
-            frame.render_widget(Paragraph::new("按 a 添加目录").fg(SECONDARY), inner);
+        let title = if search.is_some() {
+            "搜索目录"
         } else {
-            let selected = rows
-                .iter()
-                .position(|row| Some(row) == app.selected.as_ref());
-            list_state.select(selected);
+            "最近目录"
+        };
+        let panel = panel(title, app.focus == Focus::History);
+        let body = panel.inner(history);
+        frame.render_widget(panel, history);
+        let inner = history_rows_area(body, search.is_some());
+        let rows = app.visible_rows();
+        let selected = if let Some(search) = search {
+            if !body.is_empty() {
+                let (text, col) = search.field.visible(body.width);
+                let line = Rect::new(body.x, body.y, body.width, 1);
+                let input = if search.field.text.is_empty() {
+                    Paragraph::new("输入项目名或路径").fg(SECONDARY)
+                } else {
+                    Paragraph::new(text)
+                };
+                frame.render_widget(input, line);
+                frame.set_cursor_position(Position::new(body.x + col, body.y));
+            }
+            let selected = search.selected_index(&rows);
+            search_path = selected.map(|index| rows[index].path().clone());
+            selected
+        } else {
+            rows.iter()
+                .position(|row| Some(row) == app.selected.as_ref())
+        };
+        list_state.select(selected);
+        if rows.is_empty() {
+            let message = if search.is_some() {
+                "没有匹配的目录"
+            } else {
+                "按 a 添加目录"
+            };
+            frame.render_widget(Paragraph::new(message).fg(SECONDARY), inner);
+        } else {
             let items = rows.into_iter().map(|row| match row {
                 Row::Directory(path) => {
                     let disclosure = match app.sessions.get(&path) {
-                        Some(sessions) if !sessions.is_empty() => {
+                        Some(sessions) if search.is_none() && !sessions.is_empty() => {
                             if app.expanded.contains(&path) {
                                 "- "
                             } else {
@@ -369,23 +405,25 @@ pub fn draw(
         draw_shell(frame, app, shell, tooltip.is_some());
     }
 
-    if let Some(status) = &app.status {
-        frame.render_widget(Paragraph::new(status.as_str()).fg(ERROR), layout.detail);
-    } else {
-        let path = match app.focus {
-            Focus::History => app.selected.as_ref().map(Row::path),
-            Focus::Shell => app.current.as_ref().map(|(path, _)| path),
-        };
-        if let Some(path) = path {
-            frame.render_widget(
-                Paragraph::new(fit(
-                    &path.to_string_lossy(),
-                    usize::from(layout.detail.width),
-                ))
-                .fg(SECONDARY),
-                layout.detail,
-            );
-        }
+    let search_error = search
+        .map(|search| search.field.error.as_str())
+        .filter(|error| !error.is_empty());
+    let path = match app.focus {
+        Focus::History if search.is_some() => search_path.as_ref(),
+        Focus::History => app.selected.as_ref().map(Row::path),
+        Focus::Shell => app.current.as_ref().map(|(path, _)| path),
+    };
+    if let Some(status) = search_error.or(app.status.as_deref()) {
+        frame.render_widget(Paragraph::new(status).fg(ERROR), layout.detail);
+    } else if let Some(path) = path {
+        frame.render_widget(
+            Paragraph::new(fit(
+                &path.to_string_lossy(),
+                usize::from(layout.detail.width),
+            ))
+            .fg(SECONDARY),
+            layout.detail,
+        );
     }
     let exit = exit_button(area);
     let sidebar = sidebar_button(area);
@@ -394,9 +432,11 @@ pub fn draw(
         ..layout.shortcuts
     };
     let shortcuts = match app.focus {
-        Focus::History if hints.width < 39 => "点击/↑↓ Enter a Del F6",
-        Focus::History if hints.width < 67 => "Enter 打开  Del 删除  F6 切换  n 新终端",
-        Focus::History => "点击/↑↓  Enter 打开  空格 展开  n 新终端  r 命名  Del 删除  F6 切换",
+        Focus::History if search.is_some() && hints.width < 34 => "↑↓ Enter Esc",
+        Focus::History if search.is_some() => "↑↓ 选择  Enter 打开  Esc 取消",
+        Focus::History if hints.width < 39 => "点击/↑↓ / 搜索 Enter a Del F6",
+        Focus::History if hints.width < 67 => "/ 搜索  Enter 打开  Del 删除  F6 切换",
+        Focus::History => "/ 搜索  Enter 打开  空格 展开  n 新终端  r 命名  Del 删除  F6 切换",
         Focus::Shell if hints.width < 30 => "Ctrl+F8 菜单  F6 目录",
         Focus::Shell if hints.width < 39 => "Ctrl+F8 菜单  拖选 Ctrl+C 复制",
         Focus::Shell if hints.width < 61 => "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录",
@@ -540,6 +580,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, running: usize) {
     let (rect, title) = match modal {
         Modal::Path(_) => (centered(area, 72, 7), "添加目录"),
         Modal::Rename(_) => (centered(area, 50, 7), "命名终端"),
+        Modal::Search(_) => return,
         Modal::Quit(_) => (quit_dialog(area), "退出程序"),
         Modal::Session(_) => (session_dialog(area), "PowerShell"),
     };
@@ -575,6 +616,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, running: usize) {
                 );
             }
         }
+        Modal::Search(_) => {}
         Modal::Quit(selected) => {
             let prompt = if running == 0 {
                 "会话已全部结束。关闭程序？".into()

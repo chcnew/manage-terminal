@@ -35,8 +35,24 @@ pub enum Focus {
 pub enum Modal {
     Path(PathInput),
     Rename(PathInput),
+    Search(DirectorySearch),
     Quit(QuitAction),
     Session(SessionAction),
+}
+
+#[derive(Default)]
+pub struct DirectorySearch {
+    pub field: PathInput,
+    selected: Option<Row>,
+}
+
+impl DirectorySearch {
+    pub fn selected_index(&self, results: &[Row]) -> Option<usize> {
+        results
+            .iter()
+            .position(|row| Some(row) == self.selected.as_ref())
+            .or_else(|| (!results.is_empty()).then_some(0))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -165,11 +181,7 @@ impl App {
 
     pub fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
-        for path in self
-            .history
-            .iter()
-            .chain(self.sessions.keys().filter(|path| !self.history.contains(path)))
-        {
+        for path in self.directory_paths() {
             rows.push(Row::Directory(path.clone()));
             if self.expanded.contains(path)
                 && let Some(sessions) = self.sessions.get(path)
@@ -180,6 +192,36 @@ impl App {
             }
         }
         rows
+    }
+
+    fn directory_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.history.iter().chain(
+            self.sessions
+                .keys()
+                .filter(|path| !self.history.contains(path)),
+        )
+    }
+
+    fn search_rows(&self, field: &PathInput) -> Vec<Row> {
+        let query = field.value().replace('/', "\\").to_lowercase();
+        self.directory_paths()
+            .filter(|path| {
+                path.to_string_lossy()
+                    .replace('/', "\\")
+                    .to_lowercase()
+                    .contains(&query)
+            })
+            .cloned()
+            .map(Row::Directory)
+            .collect()
+    }
+
+    pub fn visible_rows(&self) -> Vec<Row> {
+        if let Some(Modal::Search(search)) = &self.modal {
+            self.search_rows(&search.field)
+        } else {
+            self.rows()
+        }
     }
 
     pub fn active(&self) -> Option<&Session> {
@@ -347,9 +389,9 @@ impl App {
                 {
                     self.last_directory_click = None;
                     let position = Position::new(mouse.column, mouse.row);
-                    if self.modal.is_none()
-                        && let Some(body) = self.layout(area).history.map(ui::pane_body)
-                        && let Some(row) = ui::history_hit(&self, body, &list, position)
+                    if matches!(self.modal, None | Some(Modal::Search(_)))
+                        && let Some(pane) = self.layout(area).history
+                        && let Some(row) = ui::history_hit(&self, pane, &list, position)
                     {
                         self.status = open_in_explorer(row.path())
                             .err()
@@ -391,6 +433,31 @@ impl App {
         let previous = self.last_directory_click.take();
         self.shell_selection = None;
         let position = Position::new(mouse.column, mouse.row);
+        if matches!(self.modal, None | Some(Modal::Search(_))) {
+            if ui::exit_button(area).contains(position) {
+                self.modal = None;
+                return self.request_quit();
+            }
+            if ui::sidebar_button(area).contains(position) {
+                self.modal = None;
+                self.toggle_sidebar(area);
+                return false;
+            }
+        }
+        if matches!(self.modal, Some(Modal::Search(_))) {
+            let row = self
+                .layout(area)
+                .history
+                .and_then(|pane| ui::history_hit(self, pane, list, position));
+            if let Some(Modal::Search(search)) = &mut self.modal
+                && let Some(row) = row
+            {
+                search.selected = Some(row);
+                search.field.error.clear();
+                self.status = None;
+            }
+            return false;
+        }
         if let Some(modal) = &self.modal {
             if matches!(modal, Modal::Session(_))
                 && let Some((action, _)) = ui::session_buttons(area)
@@ -410,13 +477,6 @@ impl App {
             return false;
         }
 
-        if ui::exit_button(area).contains(position) {
-            return self.request_quit();
-        }
-        if ui::sidebar_button(area).contains(position) {
-            self.toggle_sidebar(area);
-            return false;
-        }
         let layout = self.layout(area);
         if let Some((pane, _)) = layout.shell.zip(self.active())
             && ui::shell_close_button(pane, &ui::shell_title(self))
@@ -440,10 +500,10 @@ impl App {
             return false;
         }
 
-        let Some(body) = layout.history.map(ui::pane_body) else {
+        let Some(pane) = layout.history else {
             return false;
         };
-        let Some(row) = ui::history_hit(self, body, list, position) else {
+        let Some(row) = ui::history_hit(self, pane, list, position) else {
             return false;
         };
         let now = Instant::now();
@@ -458,7 +518,7 @@ impl App {
             last_path == path && row == mouse.row && now.duration_since(at) <= DOUBLE_CLICK_INTERVAL
         });
         // Only the +/- cell toggles expansion; the rest of the row selects.
-        let toggle = position.x == body.x + 2
+        let toggle = position.x == ui::pane_body(pane).x + 2
             && self
                 .sessions
                 .get(&path)
@@ -769,6 +829,42 @@ impl App {
         self.selected = rows.get(index.min(rows.len().saturating_sub(1))).cloned();
     }
 
+    fn search_key(&mut self, mut search: DirectorySearch, key: KeyEvent, area: Rect) {
+        search.field.error.clear();
+        self.status = None;
+        match key.code {
+            KeyCode::Up | KeyCode::Down | KeyCode::Enter => {
+                let results = self.search_rows(&search.field);
+                if let Some(index) = search.selected_index(&results) {
+                    match key.code {
+                        KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                            match self.open(results[index].path(), area, false) {
+                                Ok(()) => return,
+                                Err(error) => search.field.error = format!("{error:#}"),
+                            }
+                        }
+                        KeyCode::Up => {
+                            search.selected = Some(results[index.saturating_sub(1)].clone())
+                        }
+                        KeyCode::Down => {
+                            search.selected =
+                                Some(results[(index + 1).min(results.len() - 1)].clone())
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                let previous = search.field.text.clone();
+                search.field.edit(key);
+                if search.field.text != previous {
+                    search.selected = None;
+                }
+            }
+        }
+        self.modal = Some(Modal::Search(search));
+    }
+
     fn key(&mut self, key: KeyEvent, area: Rect) -> bool {
         self.last_directory_click = None;
         if matches!(key.code, KeyCode::Char('c' | 'C'))
@@ -779,6 +875,24 @@ impl App {
             return false;
         }
         self.shell_selection = None;
+        if key.code == KeyCode::F(6)
+            && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::CONTROL)
+            && matches!(self.modal, None | Some(Modal::Search(_)))
+        {
+            if key.kind == KeyEventKind::Press {
+                self.modal = None;
+                if key.modifiers == KeyModifiers::CONTROL {
+                    self.toggle_sidebar(area);
+                } else if self.sidebar_hidden || self.active().is_some() {
+                    self.sidebar_hidden = false;
+                    self.focus = match self.focus {
+                        Focus::History => Focus::Shell,
+                        Focus::Shell => Focus::History,
+                    };
+                }
+            }
+            return false;
+        }
         if key.code == KeyCode::F(8)
             && key.modifiers == KeyModifiers::CONTROL
             && self.modal.is_none()
@@ -821,6 +935,7 @@ impl App {
                     field.edit(key);
                     self.modal = Some(Modal::Rename(field));
                 }
+                (Modal::Search(search), _) => self.search_key(search, key, area),
                 (Modal::Session(action), KeyCode::Enter) if key.kind == KeyEventKind::Press => {
                     self.apply_session_action(action);
                 }
@@ -848,22 +963,6 @@ impl App {
             return false;
         }
 
-        if key.code == KeyCode::F(6)
-            && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::CONTROL)
-        {
-            if key.kind == KeyEventKind::Press {
-                if key.modifiers == KeyModifiers::CONTROL {
-                    self.toggle_sidebar(area);
-                } else if self.sidebar_hidden || self.active().is_some() {
-                    self.sidebar_hidden = false;
-                    self.focus = match self.focus {
-                        Focus::History => Focus::Shell,
-                        Focus::Shell => Focus::History,
-                    };
-                }
-            }
-            return false;
-        }
         if key.code == KeyCode::F(2) && key.modifiers.is_empty() {
             if key.kind == KeyEventKind::Press {
                 let target = match self.focus {
@@ -966,6 +1065,12 @@ impl App {
             KeyCode::Char('a') if key.modifiers.is_empty() => {
                 self.modal = Some(Modal::Path(PathInput::default()))
             }
+            KeyCode::Char('/')
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                self.status = None;
+                self.modal = Some(Modal::Search(DirectorySearch::default()));
+            }
             KeyCode::Char('n') if key.modifiers.is_empty() => {
                 if let Some(row) = self.selected.clone() {
                     self.open_new_session(row.path(), area);
@@ -1028,7 +1133,10 @@ impl App {
     }
 
     fn paste(&mut self, text: String) {
-        if let Some(Modal::Path(field) | Modal::Rename(field)) = &mut self.modal {
+        if let Some(Modal::Search(search)) = &mut self.modal {
+            search.field.insert(&text);
+            search.selected = None;
+        } else if let Some(Modal::Path(field) | Modal::Rename(field)) = &mut self.modal {
             field.insert(&text);
         } else if self.modal.is_none()
             && self.focus == Focus::Shell

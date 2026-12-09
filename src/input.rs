@@ -117,7 +117,7 @@ impl PathInput {
             {
                 match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
                     Ok(text) => self.insert(&text),
-                    Err(error) => self.error = format!("无法粘贴路径 {error}"),
+                    Err(error) => self.error = format!("无法粘贴 {error}"),
                 }
             }
             KeyCode::Char(ch)
@@ -131,7 +131,7 @@ impl PathInput {
 
     pub fn insert(&mut self, text: &str) {
         if text.chars().any(char::is_control) {
-            self.error = "请输入单行目录路径".into();
+            self.error = "请输入单行内容".into();
             return;
         }
         self.text.insert_str(self.cursor, text);

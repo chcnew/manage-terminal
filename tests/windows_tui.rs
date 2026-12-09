@@ -302,6 +302,50 @@ fn clicks_the_visible_row_in_a_scrolled_history() {
 }
 
 #[test]
+fn searches_history_by_path_and_opens_the_selected_match() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("manage-terminal");
+    fs::create_dir(&store).unwrap();
+    let archived = root.path().join("旧目录");
+    let first = root.path().join("项目 Alpha");
+    let second = root.path().join("项目 Alfa");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::write(
+        store.join("history.json"),
+        serde_json::to_vec(&[&archived, &first, &second]).unwrap(),
+    )
+    .unwrap();
+
+    let mut tui = Tui::start(root.path(), None);
+    tui.expect("最近目录");
+    tui.send("/missing-match\r");
+    tui.expect("没有匹配的目录");
+    tui.send("\x1b");
+    tui.expect(">   ");
+    tui.expect("最近目录");
+
+    tui.send("/旧目录\r");
+    tui.expect("无法访问目录");
+    tui.expect("搜索目录");
+    tui.send("\x1b");
+    tui.expect("最近目录");
+
+    tui.send("//项目 AL");
+    tui.expect("搜索目录");
+    tui.expect("项目 Alpha");
+    tui.expect("项目 Alfa");
+    tui.send("\x1b[B\r");
+    tui.expect("项目 Alfa>");
+    tui.send("'slash-' + (6/2)\r");
+    tui.expect("slash-3");
+    tui.send("exit\r");
+    tui.expect("PowerShell 已退出");
+    tui.send("q");
+    tui.exited();
+}
+
+#[test]
 fn title_button_can_cancel_minimize_and_close_the_current_shell() {
     let root = tempfile::tempdir().unwrap();
     let mut tui = Tui::start(root.path(), Some("."));
