@@ -286,6 +286,9 @@ fn clicks_the_visible_row_in_a_scrolled_history() {
     tui.expect("目录 00");
     tui.send("\x1b[F"); // End scrolls past the first nine entries.
     tui.expect("目录 34");
+    tui.send("\x1b[<2;5;3M\x1b[<2;5;3m");
+    tui.expect("无法访问目录");
+    tui.expect(&paths[10].to_string_lossy());
     tui.click(5, 3);
     tui.send("\x1b[3~");
     tui.expect("已删除目录历史");

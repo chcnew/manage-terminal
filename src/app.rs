@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -339,6 +339,21 @@ impl App {
                 {
                     if self.click(mouse, area, &list) {
                         return Ok(());
+                    }
+                }
+                Event::Mouse(mouse)
+                    if mouse.kind == MouseEventKind::Down(MouseButton::Right)
+                        && mouse.modifiers.is_empty() =>
+                {
+                    self.last_directory_click = None;
+                    let position = Position::new(mouse.column, mouse.row);
+                    if self.modal.is_none()
+                        && let Some(body) = self.layout(area).history.map(ui::pane_body)
+                        && let Some(row) = ui::history_hit(&self, body, &list, position)
+                    {
+                        self.status = open_in_explorer(row.path())
+                            .err()
+                            .map(|error| format!("{error:#}"));
                     }
                 }
                 Event::Mouse(mouse)
@@ -1030,6 +1045,16 @@ impl App {
             }
         }
     }
+}
+
+fn open_in_explorer(path: &Path) -> Result<()> {
+    let directory = history::directory(path)?;
+    let windows = std::env::var_os("SystemRoot").context("未设置 SystemRoot")?;
+    std::process::Command::new(PathBuf::from(windows).join("explorer.exe"))
+        .arg(&directory)
+        .spawn()
+        .with_context(|| format!("无法用文件资源管理器打开 {}", directory.display()))?;
+    Ok(())
 }
 
 impl Drop for App {
