@@ -137,7 +137,41 @@ impl ShellSelection {
         let cells = self.cells(screen, area)?;
         let &(start_row, start_col) = cells.start();
         let &(end_row, end_col) = cells.end();
-        Some(screen.contents_between(start_row, start_col, end_row, end_col + 1))
+        let mut text = String::new();
+        for row in start_row..=end_row {
+            let start = if row == start_row { start_col } else { 0 };
+            let end = if row == end_row {
+                end_col + 1
+            } else {
+                area.width
+            };
+            let wrapped = screen.row_wrapped(row);
+            let content_end = if !wrapped {
+                // Keep spaces within the line, even if the selection ends on one.
+                (start..area.width)
+                    .rfind(|&col| {
+                        screen.cell(row, col).is_some_and(|cell| {
+                            cell.is_wide_continuation() || !matches!(cell.contents(), "" | " ")
+                        })
+                    })
+                    .map_or(start, |col| col + 1)
+            } else if row < end_row
+                && screen
+                    .cell(row, area.width - 1)
+                    .is_some_and(|cell| cell.contents() == " ")
+                && screen.cell(row + 1, 0).is_some_and(vt100::Cell::is_wide)
+            {
+                // ConPTY fills the last column when the next wide character needs two cells.
+                area.width - 1
+            } else {
+                area.width
+            };
+            text.push_str(&screen.contents_between(row, start, row, end.min(content_end)));
+            if row < end_row && !wrapped {
+                text.push('\n');
+            }
+        }
+        Some(text)
     }
 }
 
@@ -1106,6 +1140,8 @@ impl App {
             return false;
         };
         if !text.is_empty() {
+            #[cfg(windows)]
+            let text = text.replace('\n', "\r\n");
             self.status = Some(
                 match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
                     Ok(()) => "已复制到剪贴板".into(),
@@ -1205,6 +1241,57 @@ mod tests {
         assert_eq!(
             selection.text(parser.screen(), area).as_deref(),
             Some("中文bcd\n下")
+        );
+    }
+
+    #[test]
+    fn shell_selection_removes_line_end_padding_and_keeps_indentation() {
+        let area = Rect::new(30, 1, 16, 4);
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(area.height).unwrap(),
+            NonZeroU16::new(area.width).unwrap(),
+            0,
+        );
+        parser.process(b"first    \r\n   \r\n  two  words   \r\nlast   ");
+        let mut selection = ShellSelection {
+            area,
+            anchor: Position::new(area.x, area.y),
+            end: Some(Position::new(area.right() - 1, area.bottom() - 1)),
+            dragging: false,
+        };
+        assert_eq!(
+            selection.text(parser.screen(), area).as_deref(),
+            Some("first\n\n  two  words\nlast")
+        );
+
+        selection.anchor = Position::new(area.x + 2, area.y + 2);
+        selection.end = Some(Position::new(area.x + 6, area.y + 2));
+        assert_eq!(
+            selection.text(parser.screen(), area).as_deref(),
+            Some("two  ")
+        );
+    }
+
+    #[test]
+    fn shell_selection_joins_soft_wraps_without_wide_character_padding() {
+        let area = Rect::new(30, 1, 6, 5);
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(area.height).unwrap(),
+            NonZeroU16::new(area.width).unwrap(),
+            0,
+        );
+        // ConPTY inserts a space when a wide character will not fit in the last column.
+        parser.process("abcde 中文\r\nalpha beta\r\nend".as_bytes());
+        let selection = ShellSelection {
+            area,
+            anchor: Position::new(area.x, area.y),
+            end: Some(Position::new(area.x + 2, area.bottom() - 1)),
+            dragging: false,
+        };
+
+        assert_eq!(
+            selection.text(parser.screen(), area).as_deref(),
+            Some("abcde中文\nalpha beta\nend")
         );
     }
 }
