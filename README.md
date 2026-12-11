@@ -32,7 +32,8 @@
 | PowerShell | `F2` | 命名当前终端 |
 | 目录列表 | `Del` | 删除历史项。正在运行的会话显示「仅本次」，直到会话退出 |
 | 两侧 | 点击右下角「退出」，或在目录列表按 `q` | 有运行中的会话时选择「关闭」或「取消」，默认选中「取消」 |
-| PowerShell | `Shift+PgUp` / `Shift+PgDn` | 翻阅输出 |
+| PowerShell | 鼠标单击命令行 | 把光标移到点击处（仅限光标所在行，点击空白处停在输入末尾） |
+| PowerShell | 滚轮，或 `Shift+PgUp` / `Shift+PgDn` | 翻阅输出；输入或滚轮向下回到最新 |
 | PowerShell | 拖选文字后按 `Ctrl+C` | 复制到系统剪贴板 |
 | PowerShell | `Ctrl+F8`，或点击标题旁的 `[X]` | 打开会话菜单，可关闭、取消或最小化 |
 | PowerShell | `exit` | 关闭当前终端。目录里还有其他终端时自动切到相邻终端，全部退出后回到列表 |
@@ -45,7 +46,7 @@
 
 通过右下角「退出」或在目录列表按 `q`，程序会检查包括最小化在内的会话。退出弹窗里的「关闭」会结束这些会话。Windows Terminal 窗口或标签页自带的关闭按钮由宿主管理，宿主关闭时会结束其中的程序和会话。[Windows ConPTY 的关闭行为](https://learn.microsoft.com/en-us/windows/console/closepseudoconsole)
 
-在右侧终端直接拖选文字，按 `Ctrl+C` 复制。没有选区时，`Ctrl+C` 传给右侧终端。按住 `Shift` 拖动可使用 Windows Terminal 的原生选区。
+在右侧终端直接拖选文字，按 `Ctrl+C` 复制。没有选区时，`Ctrl+C` 传给右侧终端。按住 `Shift` 拖动可使用 Windows Terminal 的原生选区。在光标所在的命令行上单击（不拖动），光标会移到点击的字符处，方便修改长命令；点击行尾空白则停在输入末尾。
 
 在 Windows Terminal 中，`Ctrl` + `+` 放大字号，`Ctrl` + `-` 缩小，`Ctrl` + `0` 恢复默认字号。要用滚轮调整，先按 `Ctrl+F7` 进入字号调整模式，再按住 `Ctrl` 滚动。调好后再按 `Ctrl+F7` 返回管理界面，PowerShell 会话会在后台继续运行。[Windows Terminal 快捷键](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/actions#adjust-font-size) · [滚轮设置](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/interaction#adjust-terminal-font-size-by-scrolling-while-holding-the-ctrl-key)
 

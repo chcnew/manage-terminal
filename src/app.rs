@@ -399,13 +399,19 @@ impl App {
                         ) =>
                 {
                     self.last_directory_click = None;
+                    let up = mouse.kind == MouseEventKind::ScrollUp;
                     if let Some(tip) = tooltip.as_mut().filter(|tip| tip.ready()) {
-                        tip.scroll(if mouse.kind == MouseEventKind::ScrollUp {
-                            -3
-                        } else {
-                            3
-                        });
+                        tip.scroll(if up { -3 } else { 3 });
                         redraw = true;
+                    } else if self.modal.is_none()
+                        && let Some(pane) = self.layout(area).shell
+                        && pane.contains(Position::new(mouse.column, mouse.row))
+                    {
+                        self.shell_selection = None;
+                        if let Some(session) = self.active().filter(|session| session.ready) {
+                            session.scroll_lines(if up { 3 } else { -3 });
+                            redraw = true;
+                        }
                     }
                     continue;
                 }
@@ -590,10 +596,24 @@ impl App {
         if mouse.kind == MouseEventKind::Up(MouseButton::Left) {
             selection.dragging = false;
             if selection.end.is_none() {
+                let (area, anchor) = (selection.area, selection.anchor);
                 self.shell_selection = None;
+                self.move_shell_cursor(area, anchor);
             }
         }
         true
+    }
+
+    fn move_shell_cursor(&mut self, area: Rect, position: Position) {
+        let Some(session) = self.active().filter(|session| session.ready) else {
+            return;
+        };
+        let bytes = session.screen(|screen| cursor_move_bytes(screen, area, position));
+        if !bytes.is_empty()
+            && let Err(error) = session.send(bytes)
+        {
+            self.status = Some(format!("{error:#}"));
+        }
     }
 
     fn open_history_path(&mut self, path: &Path, area: Rect) {
@@ -1191,6 +1211,61 @@ impl App {
     }
 }
 
+/// A plain click on the cursor's row moves the shell cursor by arrow keys.
+fn cursor_move_bytes(screen: &vt100::Screen, area: Rect, position: Position) -> Vec<u8> {
+    if screen.scrollback() != 0 || screen.alternate_screen() || screen.hide_cursor() {
+        return Vec::new();
+    }
+    let (row, col) = screen.cursor_position();
+    if position.y - area.y != row {
+        return Vec::new();
+    }
+    let col = col.min(area.width);
+    let mut target = (position.x - area.x).min(area.width);
+    if target < area.width
+        && screen
+            .cell(row, target)
+            .is_some_and(vt100::Cell::is_wide_continuation)
+    {
+        target -= 1;
+    }
+    if target > col {
+        // Clicking blank space lands at the end of the visible input, so arrow
+        // keys never run past it (e.g. into an inline prediction).
+        let content_end = (0..area.width)
+            .rfind(|&x| {
+                screen
+                    .cell(row, x)
+                    .is_some_and(|cell| !matches!(cell.contents(), "" | " "))
+            })
+            .map_or(0, |x| x + 1);
+        target = target.min(content_end.max(col));
+    }
+    let (lo, hi, direction) = if target > col {
+        (col, target, 'C')
+    } else if target < col {
+        (target, col, 'D')
+    } else {
+        return Vec::new();
+    };
+    let steps = (lo..hi)
+        .filter(|&x| {
+            !screen
+                .cell(row, x)
+                .is_some_and(vt100::Cell::is_wide_continuation)
+        })
+        .count();
+    if steps == 0 {
+        return Vec::new();
+    }
+    let sequence = if screen.application_cursor() {
+        format!("\x1bO{direction}")
+    } else {
+        format!("\x1b[{direction}")
+    };
+    sequence.repeat(steps).into_bytes()
+}
+
 fn open_in_explorer(path: &Path) -> Result<()> {
     let directory = history::directory(path)?;
     let windows = std::env::var_os("SystemRoot").context("未设置 SystemRoot")?;
@@ -1217,6 +1292,54 @@ mod tests {
     use std::num::NonZeroU16;
 
     use super::*;
+
+    #[test]
+    fn click_moves_the_cursor_by_graphemes_on_the_same_row() {
+        let area = Rect::new(0, 0, 12, 3);
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(area.height).unwrap(),
+            NonZeroU16::new(area.width).unwrap(),
+            0,
+        );
+        parser.process(b"PS> abc");
+        // Cursor rests after "abc"; clicking the 'a' steps left three times.
+        assert_eq!(
+            cursor_move_bytes(parser.screen(), area, Position::new(4, 0)),
+            b"\x1b[D\x1b[D\x1b[D"
+        );
+        // Other rows and the cursor's own cell do nothing.
+        assert!(cursor_move_bytes(parser.screen(), area, Position::new(4, 1)).is_empty());
+        assert!(cursor_move_bytes(parser.screen(), area, Position::new(7, 0)).is_empty());
+        // Clicking blank space clamps to the end of the visible text.
+        parser.process(b"\x1b[2D"); // cursor onto 'b'
+        assert_eq!(
+            cursor_move_bytes(parser.screen(), area, Position::new(11, 0)),
+            b"\x1b[C\x1b[C"
+        );
+    }
+
+    #[test]
+    fn click_counts_wide_characters_once_and_honors_cursor_mode() {
+        let area = Rect::new(0, 0, 12, 3);
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(area.height).unwrap(),
+            NonZeroU16::new(area.width).unwrap(),
+            0,
+        );
+        parser.process("PS> 中文x".as_bytes());
+        // Clicking either half of 文 lands on its first cell: two steps left.
+        for column in [6, 7] {
+            assert_eq!(
+                cursor_move_bytes(parser.screen(), area, Position::new(column, 0)),
+                b"\x1b[D\x1b[D"
+            );
+        }
+        parser.process(b"\x1b[?1h");
+        assert_eq!(
+            cursor_move_bytes(parser.screen(), area, Position::new(4, 0)),
+            b"\x1bOD\x1bOD\x1bOD"
+        );
+    }
 
     #[test]
     fn shell_selection_preserves_wide_text_and_logical_line_breaks() {

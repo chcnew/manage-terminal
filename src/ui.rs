@@ -441,13 +441,13 @@ pub fn draw(
         Focus::Shell if hints.width < 39 => "Ctrl+F8 菜单  拖选 Ctrl+C 复制",
         Focus::Shell if hints.width < 61 => "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录",
         Focus::Shell if hints.width < 70 => {
-            "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录  Shift+PgUp/PgDn 翻页"
+            "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录  滚轮/Shift+PgUp 回看"
         }
         Focus::Shell if hints.width < 81 => {
-            "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录  Shift+PgUp/PgDn 翻页  F2 命名"
+            "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录  滚轮/Shift+PgUp 回看  F2 命名"
         }
         Focus::Shell => {
-            "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录  Shift+PgUp/PgDn 翻页  F2 命名  exit 关闭"
+            "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录  滚轮/Shift+PgUp 回看  F2 命名  exit 关闭"
         }
     };
     frame.render_widget(Paragraph::new(shortcuts).fg(SECONDARY), hints);
@@ -482,7 +482,14 @@ fn draw_shell(frame: &mut Frame, app: &App, pane: Rect, tooltip_shown: bool) {
         || label.clone(),
         |button| fit(&label, usize::from((button.x - pane.x).saturating_sub(3))),
     );
-    let panel = panel(&title, focused);
+    let mut panel = panel(&title, focused);
+    let scrollback = active.map_or(0, |session| session.screen(|screen| screen.scrollback()));
+    if scrollback > 0 {
+        panel = panel.title_bottom(Line::styled(
+            format!(" 回看 {scrollback} 行，滚轮向下或输入返回最新 "),
+            Style::default().fg(SECONDARY),
+        ));
+    }
     let area = panel.inner(pane);
     frame.render_widget(panel, pane);
     if let Some(button) = button {

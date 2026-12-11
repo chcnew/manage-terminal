@@ -670,3 +670,104 @@ fn expanded_tree_switches_and_renames_terminals_in_one_directory() {
     tui.send("q");
     tui.exited();
 }
+
+#[test]
+fn clicking_the_command_line_moves_the_shell_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = Tui::start(root.path(), Some("."));
+    tui.expect("PS ");
+    tui.send("'aaabbb'");
+    tui.expect("'aaabbb'");
+
+    // The echoed input also contains the inserted text, so match a whole output line.
+    let expect_line = |tui: &Tui, expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let found = tui
+                .screen
+                .lock()
+                .unwrap()
+                .screen()
+                .rows(37, 82) // shell body at the 120-column viewport
+                .any(|line| line.trim() == expected);
+            if found {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let contents = tui.screen.lock().unwrap().screen().contents();
+                panic!("missing line {expected:?}\n{contents}");
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    };
+
+    // Locate text by cell columns; byte indexes are skewed by wide sidebar glyphs.
+    let find_text = |tui: &Tui, text: &str| -> (u16, u16) {
+        let screen = tui.screen.lock().unwrap();
+        let screen = screen.screen();
+        let width = text.len() as u16;
+        for row in 0..30 {
+            for col in 0..120 - width {
+                if screen.contents_between(row, col, row, col + width) == text {
+                    return (row, col);
+                }
+            }
+        }
+        panic!("missing {text:?}");
+    };
+
+    // Click the first 'b' of the quoted input; the cursor must land before it.
+    let (row, quote) = find_text(&tui, "'aaabbb'");
+    tui.click(quote + 4 + 1, row + 1); // first 'b', one-based mouse column
+    tui.send("X\r");
+    expect_line(&tui, "aaaXbbb");
+
+    // Clicking blank space right of the input clamps to its end.
+    tui.send("'cc'");
+    tui.expect("'cc'");
+    let (row, quote) = find_text(&tui, "'cc'");
+    tui.click(quote + 20 + 1, row + 1);
+    tui.send("\x1b[DZ\r"); // one left from the end, then insert inside the quotes
+    expect_line(&tui, "ccZ");
+
+    tui.send("exit\r");
+    tui.expect("PowerShell 已退出");
+    tui.send("q");
+    tui.exited();
+}
+
+#[test]
+fn mouse_wheel_scrolls_the_shell_scrollback() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("dir")).unwrap();
+    let mut tui = Tui::start(root.path(), Some("dir"));
+    tui.expect("PS ");
+    tui.send("'wheel-' + 'top'; 1..100 | ForEach-Object { $_ }; 'wheel-' + 'bottom'\r");
+    tui.expect("wheel-bottom");
+
+    // Wheel up over the shell pane reveals earlier output and the indicator.
+    for _ in 0..30 {
+        tui.send("\x1b[<64;80;15M");
+    }
+    tui.expect("wheel-top");
+    tui.expect("回看");
+
+    // Wheel down returns to the latest output.
+    for _ in 0..30 {
+        tui.send("\x1b[<65;80;15M");
+    }
+    tui.expect("wheel-bottom");
+
+    // Typing while scrolled back also snaps to the bottom.
+    for _ in 0..30 {
+        tui.send("\x1b[<64;80;15M");
+    }
+    tui.expect("wheel-top");
+    tui.send("'typed-' + 'ok'\r");
+    tui.expect("typed-ok");
+
+    tui.send("exit\r");
+    tui.expect("PowerShell 已退出");
+    tui.send("q");
+    tui.exited();
+}

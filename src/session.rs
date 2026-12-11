@@ -176,10 +176,12 @@ impl Session {
         let mut parser = self.shared.parser.lock().unwrap();
         let screen = parser.screen_mut();
         let page = i32::from(screen.size().0.get().saturating_sub(1).max(1));
-        let offset = screen
-            .scrollback()
-            .saturating_add_signed((pages * page) as isize);
-        screen.set_scrollback(offset);
+        scroll_screen(screen, (pages * page) as isize);
+    }
+
+    pub fn scroll_lines(&self, lines: i32) {
+        let mut parser = self.shared.parser.lock().unwrap();
+        scroll_screen(parser.screen_mut(), lines as isize);
     }
 
     pub fn send(&self, bytes: Vec<u8>) -> Result<()> {
@@ -225,6 +227,11 @@ impl Session {
         drop(self.input);
         let _ = self.worker.join();
     }
+}
+
+fn scroll_screen(screen: &mut vt100::Screen, lines: isize) {
+    let offset = screen.scrollback().saturating_add_signed(lines);
+    screen.set_scrollback(offset);
 }
 
 fn pty_size(area: Rect) -> PtySize {
