@@ -19,7 +19,7 @@ use ratatui::{
 use crate::{
     MouseCapture,
     history::{self, History},
-    input::{PathInput, shell_key},
+    input::{PathInput, shell_key, shell_mouse},
     session::{self, Session},
     ui,
 };
@@ -310,6 +310,7 @@ impl App {
         let mut list = ListState::default();
         let mut tooltip: Option<ui::PathTooltip> = None;
         let mut tooltip_shown = false;
+        let mut shell_button = None;
         loop {
             if self.update_sessions() {
                 tooltip = None;
@@ -342,6 +343,7 @@ impl App {
                     if key.kind == KeyEventKind::Press {
                         self.last_directory_click = None;
                         self.shell_selection = None;
+                        shell_button = None;
                         match mouse_capture.toggle() {
                             Ok(()) if mouse_capture.paused => {}
                             Ok(()) => {
@@ -357,17 +359,29 @@ impl App {
                 Event::FocusLost => {
                     self.last_directory_click = None;
                     self.shell_selection = None;
+                    shell_button = None;
                 }
                 _ if mouse_capture.paused => continue,
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let previous = self.active().map(std::ptr::from_ref);
                     if self.key(key, area) {
                         return Ok(());
+                    }
+                    if self.modal.is_some() || self.active().map(std::ptr::from_ref) != previous {
+                        shell_button = None;
                     }
                 }
                 Event::Paste(text) => {
                     self.last_directory_click = None;
                     self.shell_selection = None;
                     self.paste(text);
+                }
+                Event::Mouse(mouse) if self.forward_shell_mouse(mouse, area, &mut shell_button) => {
+                    self.last_directory_click = None;
+                    if mouse.kind == MouseEventKind::Moved {
+                        tooltip = None;
+                        continue;
+                    }
                 }
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => {
                     let position = Position::new(mouse.column, mouse.row);
@@ -400,18 +414,17 @@ impl App {
                 {
                     self.last_directory_click = None;
                     let up = mouse.kind == MouseEventKind::ScrollUp;
-                    if let Some(tip) = tooltip.as_mut().filter(|tip| tip.ready()) {
-                        tip.scroll(if up { -3 } else { 3 });
-                        redraw = true;
-                    } else if self.modal.is_none()
+                    if self.modal.is_none()
                         && let Some(pane) = self.layout(area).shell
                         && pane.contains(Position::new(mouse.column, mouse.row))
                     {
                         self.shell_selection = None;
-                        if let Some(session) = self.active().filter(|session| session.ready) {
-                            session.scroll_lines(if up { 3 } else { -3 });
-                            redraw = true;
-                        }
+                        tooltip = None;
+                        self.scroll_shell(up, false);
+                        redraw = true;
+                    } else if let Some(tip) = tooltip.as_mut().filter(|tip| tip.ready()) {
+                        tip.scroll(if up { -3 } else { 3 });
+                        redraw = true;
                     }
                     continue;
                 }
@@ -455,6 +468,7 @@ impl App {
                 Event::Resize(..) => {
                     self.last_directory_click = None;
                     self.shell_selection = None;
+                    shell_button = None;
                 }
                 Event::Mouse(MouseEvent {
                     kind: MouseEventKind::Down(_) | MouseEventKind::Drag(_),
@@ -467,6 +481,65 @@ impl App {
             tooltip = None;
             redraw = true;
         }
+    }
+
+    fn forward_shell_mouse(
+        &mut self,
+        mut mouse: MouseEvent,
+        area: Rect,
+        pressed: &mut Option<MouseButton>,
+    ) -> bool {
+        let captured = match mouse.kind {
+            MouseEventKind::Down(_) => {
+                *pressed = None;
+                false
+            }
+            MouseEventKind::Drag(button) | MouseEventKind::Up(button) => {
+                if *pressed != Some(button) {
+                    return false;
+                }
+                if matches!(mouse.kind, MouseEventKind::Up(_)) {
+                    *pressed = None;
+                }
+                true
+            }
+            _ => false,
+        };
+        if self.modal.is_some() || self.shell_selection.as_ref().is_some_and(|s| s.dragging) {
+            return false;
+        }
+        let (Some(session), Some(pane)) = (
+            self.active().filter(|session| session.ready),
+            self.layout(area).shell,
+        ) else {
+            return false;
+        };
+        let body = ui::pane_body(pane);
+        if body.is_empty() || !captured && !body.contains(Position::new(mouse.column, mouse.row)) {
+            return false;
+        }
+        mouse.column = mouse.column.clamp(body.x, body.right() - 1) - body.x;
+        mouse.row = mouse.row.clamp(body.y, body.bottom() - 1) - body.y;
+        let Some(bytes) = session.screen(|screen| shell_mouse(mouse, screen)) else {
+            return false;
+        };
+        let result = session.send(bytes);
+        if let MouseEventKind::Down(button) = mouse.kind {
+            self.focus = Focus::Shell;
+            if result.is_ok() {
+                *pressed = Some(button);
+            }
+        }
+        if matches!(
+            mouse.kind,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            self.shell_selection = None;
+        }
+        if let Err(error) = result {
+            self.status = Some(format!("{error:#}"));
+        }
+        true
     }
 
     fn click(&mut self, mouse: MouseEvent, area: Rect, list: &ListState) -> bool {
@@ -1173,18 +1246,23 @@ impl App {
     }
 
     fn shell_key(&mut self, key: KeyEvent) {
-        if let Some(session) = self.active() {
-            match (key.code, key.modifiers) {
-                (KeyCode::PageUp, KeyModifiers::SHIFT) => session.scroll(1),
-                (KeyCode::PageDown, KeyModifiers::SHIFT) => session.scroll(-1),
-                _ => {
-                    let bytes =
-                        shell_key(key, session.screen(|screen| screen.application_cursor()));
-                    if let Err(error) = session.send(bytes) {
-                        self.status = Some(format!("{error:#}"));
-                    }
-                }
+        if key.modifiers == KeyModifiers::SHIFT
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        {
+            self.scroll_shell(key.code == KeyCode::PageUp, true);
+        } else if let Some(session) = self.active() {
+            let bytes = shell_key(key, session.screen(|screen| screen.application_cursor()));
+            if let Err(error) = session.send(bytes) {
+                self.status = Some(format!("{error:#}"));
             }
+        }
+    }
+
+    fn scroll_shell(&mut self, up: bool, by_page: bool) {
+        if let Some(session) = self.active().filter(|session| session.ready)
+            && let Err(error) = session.scroll(up, by_page)
+        {
+            self.status = Some(format!("{error:#}"));
         }
     }
 

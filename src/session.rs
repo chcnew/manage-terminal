@@ -172,16 +172,24 @@ impl Session {
         read(self.shared.parser.lock().unwrap().screen())
     }
 
-    pub fn scroll(&self, pages: i32) {
+    pub fn scroll(&self, up: bool, by_page: bool) -> Result<()> {
         let mut parser = self.shared.parser.lock().unwrap();
         let screen = parser.screen_mut();
-        let page = i32::from(screen.size().0.get().saturating_sub(1).max(1));
-        scroll_screen(screen, (pages * page) as isize);
-    }
-
-    pub fn scroll_lines(&self, lines: i32) {
-        let mut parser = self.shared.parser.lock().unwrap();
-        scroll_screen(parser.screen_mut(), lines as isize);
+        if screen.alternate_screen() {
+            drop(parser);
+            // Full-screen programs keep their own history in the alternate screen.
+            return self.send(if up { b"\x1b[5~" } else { b"\x1b[6~" }.to_vec());
+        }
+        let lines = if by_page {
+            screen.size().0.get().saturating_sub(1).max(1) as isize
+        } else {
+            3
+        };
+        let offset = screen
+            .scrollback()
+            .saturating_add_signed(if up { lines } else { -lines });
+        screen.set_scrollback(offset);
+        Ok(())
     }
 
     pub fn send(&self, bytes: Vec<u8>) -> Result<()> {
@@ -227,11 +235,6 @@ impl Session {
         drop(self.input);
         let _ = self.worker.join();
     }
-}
-
-fn scroll_screen(screen: &mut vt100::Screen, lines: isize) {
-    let offset = screen.scrollback().saturating_add_signed(lines);
-    screen.set_scrollback(offset);
 }
 
 fn pty_size(area: Rect) -> PtySize {

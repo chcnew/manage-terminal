@@ -1,6 +1,9 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as Mod};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers as Mod, MouseButton, MouseEvent, MouseEventKind,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+use vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mode};
 
 pub fn shell_key(key: KeyEvent, application_cursor: bool) -> Vec<u8> {
     let shift = key.modifiers.contains(Mod::SHIFT);
@@ -73,6 +76,73 @@ pub fn shell_key(key: KeyEvent, application_cursor: bool) -> Vec<u8> {
         _ => return Vec::new(),
     }
     bytes
+}
+
+pub fn shell_mouse(mouse: MouseEvent, screen: &vt100::Screen) -> Option<Vec<u8>> {
+    let mode = screen.mouse_protocol_mode();
+    let (rows, cols) = screen.size();
+    if mode == Mode::None
+        || screen.scrollback() != 0
+        || mouse.row >= rows.get()
+        || mouse.column >= cols.get()
+    {
+        return None;
+    }
+    let encoding = screen.mouse_protocol_encoding();
+    let button_code = |button| match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    };
+    use MouseEventKind::*;
+    let (code, suffix) = match mouse.kind {
+        Down(button) => (button_code(button), 'M'),
+        Up(button) if mode != Mode::Press => {
+            if encoding == Encoding::Sgr {
+                (button_code(button), 'm')
+            } else {
+                (3, 'M')
+            }
+        }
+        Drag(button) if matches!(mode, Mode::ButtonMotion | Mode::AnyMotion) => {
+            (32 + button_code(button), 'M')
+        }
+        Moved if mode == Mode::AnyMotion => (35, 'M'),
+        ScrollUp => (64, 'M'),
+        ScrollDown => (65, 'M'),
+        ScrollLeft => (66, 'M'),
+        ScrollRight => (67, 'M'),
+        _ => return None,
+    };
+    let code = code
+        | (u8::from(mouse.modifiers.contains(Mod::SHIFT)) << 2)
+        | (u8::from(mouse.modifiers.contains(Mod::ALT)) << 3)
+        | (u8::from(mouse.modifiers.contains(Mod::CONTROL)) << 4);
+    let col = u32::from(mouse.column) + 1;
+    let row = u32::from(mouse.row) + 1;
+    match encoding {
+        Encoding::Sgr => Some(format!("\x1b[<{code};{col};{row}{suffix}").into_bytes()),
+        Encoding::Default if col <= 223 && row <= 223 => Some(vec![
+            b'\x1b',
+            b'[',
+            b'M',
+            code + 32,
+            (col + 32) as u8,
+            (row + 32) as u8,
+        ]),
+        Encoding::Utf8 if col <= 2015 && row <= 2015 => {
+            let mut bytes = b"\x1b[M".to_vec();
+            for value in [u32::from(code), col, row] {
+                bytes.extend(
+                    char::from_u32(value + 32)?
+                        .encode_utf8(&mut [0; 4])
+                        .as_bytes(),
+                );
+            }
+            Some(bytes)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Default)]

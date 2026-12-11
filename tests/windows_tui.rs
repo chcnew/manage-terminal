@@ -771,3 +771,85 @@ fn mouse_wheel_scrolls_the_shell_scrollback() {
     tui.send("q");
     tui.exited();
 }
+
+#[test]
+fn fullscreen_program_receives_mouse_and_scroll_events_in_its_own_coordinates() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = Tui::start(root.path(), Some("."));
+    tui.expect("PS ");
+    let probe = std::env::current_exe().unwrap();
+    let probe = probe.to_string_lossy().replace('\'', "''");
+    tui.send(&format!(
+        "& '{probe}' --exact fullscreen_mouse_probe --nocapture --ignored\r"
+    ));
+    tui.expect("mouse-probe-ready");
+
+    // The shell body starts at (37, 1) in the 120-column outer screen.
+    tui.click(46, 8);
+    tui.expect("Down(Left) 8 6");
+    tui.expect("Up(Left) 8 6");
+    tui.send("\x1b[<64;80;15M");
+    tui.expect("ScrollUp 42 13");
+
+    // Release outside the pane reaches the program at the nearest pane edge.
+    tui.send("\x1b[<0;46;8M\x1b[<32;33;8M\x1b[<0;33;8m");
+    tui.expect("Drag(Left) 0 6");
+    tui.expect("Up(Left) 0 6");
+
+    tui.send("d");
+    tui.expect("mouse-probe-disabled");
+    tui.send("\x1b[<65;80;15M");
+    tui.expect("PageDown");
+    tui.send("\x1b[5;2~");
+    tui.expect("PageUp");
+    tui.send("q");
+    tui.expect("test result: ok.");
+
+    tui.send("exit\r");
+    tui.expect("PowerShell 已退出");
+    tui.send("q");
+    tui.exited();
+}
+
+#[test]
+#[ignore = "launched in the embedded PowerShell by the fullscreen mouse test"]
+fn fullscreen_mouse_probe() {
+    use crossterm::{
+        event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
+        execute,
+        style::Print,
+        terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+    };
+
+    let mut stdout = std::io::stdout();
+    terminal::enable_raw_mode().unwrap();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture).unwrap();
+    execute!(stdout, Print("mouse-probe-ready\r\n")).unwrap();
+    while event::poll(Duration::from_secs(10)).unwrap() {
+        match event::read().unwrap() {
+            Event::Mouse(mouse) => execute!(
+                stdout,
+                Print(format!(
+                    "{:?} {} {}\r\n",
+                    mouse.kind, mouse.column, mouse.row
+                ))
+            )
+            .unwrap(),
+            Event::Key(key) => match key.code {
+                KeyCode::Char('q') => break,
+                KeyCode::Char('d') => {
+                    execute!(
+                        stdout,
+                        DisableMouseCapture,
+                        Print("mouse-probe-disabled\r\n")
+                    )
+                    .unwrap();
+                }
+                code => execute!(stdout, Print(format!("{code:?}\r\n"))).unwrap(),
+            },
+            _ => {}
+        }
+    }
+    execute!(stdout, DisableMouseCapture, LeaveAlternateScreen).unwrap();
+    terminal::disable_raw_mode().unwrap();
+}
