@@ -1,6 +1,7 @@
 mod app;
 mod history;
 mod input;
+mod logs;
 mod session;
 mod ui;
 
@@ -65,6 +66,16 @@ fn main() -> Result<()> {
         bail!("用法  manage-terminal [目录路径]");
     }
 
+    logs::init();
+    let result = run(path);
+    match &result {
+        Ok(()) => logs::runtime(format_args!("exit")),
+        Err(error) => logs::runtime(format_args!("exit error={error}")),
+    }
+    result
+}
+
+fn run(path: Option<std::ffi::OsString>) -> Result<()> {
     #[cfg(windows)]
     session::use_system_conpty()?;
 

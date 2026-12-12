@@ -479,6 +479,7 @@ dependencies = [
  "ratatui",
  "serde_json",
  "tempfile",
+ "time",
  "unicode-segmentation",
  "unicode-width",
  "vt100",

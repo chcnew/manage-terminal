@@ -178,6 +178,7 @@ impl ShellSelection {
 pub struct App {
     store: History,
     last_directory_click: Option<(PathBuf, u16, Instant)>,
+    last_pi_wheel: Option<(MouseEventKind, Instant)>,
     pub shell_selection: Option<ShellSelection>,
     pub sidebar_hidden: bool,
     pub history: Vec<PathBuf>,
@@ -200,6 +201,7 @@ impl App {
         Self {
             store,
             last_directory_click: None,
+            last_pi_wheel: None,
             shell_selection: None,
             sidebar_hidden: false,
             selected: history.first().cloned().map(Row::Directory),
@@ -406,7 +408,7 @@ impl App {
                     continue;
                 }
                 Event::Mouse(mouse)
-                    if mouse.modifiers.is_empty()
+                    if matches!(mouse.modifiers, KeyModifiers::NONE | KeyModifiers::CONTROL)
                         && matches!(
                             mouse.kind,
                             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -420,7 +422,12 @@ impl App {
                     {
                         self.shell_selection = None;
                         tooltip = None;
-                        self.scroll_shell(up, false);
+                        let step = if mouse.modifiers == KeyModifiers::CONTROL {
+                            session::Scroll::Line
+                        } else {
+                            session::Scroll::Wheel
+                        };
+                        self.scroll_shell(up, step);
                         redraw = true;
                     } else if let Some(tip) = tooltip.as_mut().filter(|tip| tip.ready()) {
                         tip.scroll(if up { -3 } else { 3 });
@@ -489,6 +496,13 @@ impl App {
         area: Rect,
         pressed: &mut Option<MouseButton>,
     ) -> bool {
+        let (x, y, kind, modifiers) = (mouse.column, mouse.row, mouse.kind, mouse.modifiers);
+        let skip = |reason: &str| {
+            crate::logs::mouse(format_args!(
+                "{kind:?} outer=({x},{y}) modifiers={modifiers:?} skipped={reason}"
+            ));
+            false
+        };
         let captured = match mouse.kind {
             MouseEventKind::Down(_) => {
                 *pressed = None;
@@ -496,7 +510,13 @@ impl App {
             }
             MouseEventKind::Drag(button) | MouseEventKind::Up(button) => {
                 if *pressed != Some(button) {
-                    return false;
+                    return skip(
+                        if self.shell_selection.as_ref().is_some_and(|s| s.dragging) {
+                            "selection"
+                        } else {
+                            "no_matching_press"
+                        },
+                    );
                 }
                 if matches!(mouse.kind, MouseEventKind::Up(_)) {
                     *pressed = None;
@@ -505,25 +525,91 @@ impl App {
             }
             _ => false,
         };
-        if self.modal.is_some() || self.shell_selection.as_ref().is_some_and(|s| s.dragging) {
-            return false;
+        if self.modal.is_some() {
+            return skip("modal");
+        }
+        if self.shell_selection.as_ref().is_some_and(|s| s.dragging) {
+            return skip("selection");
         }
         let (Some(session), Some(pane)) = (
             self.active().filter(|session| session.ready),
             self.layout(area).shell,
         ) else {
-            return false;
+            return skip("no_ready_shell");
         };
         let body = ui::pane_body(pane);
         if body.is_empty() || !captured && !body.contains(Position::new(mouse.column, mouse.row)) {
+            crate::logs::mouse(format_args!(
+                "{kind:?} outer=({x},{y}) body={body:?} skipped=outside"
+            ));
             return false;
         }
         mouse.column = mouse.column.clamp(body.x, body.right() - 1) - body.x;
         mouse.row = mouse.row.clamp(body.y, body.bottom() - 1) - body.y;
-        let Some(bytes) = session.screen(|screen| shell_mouse(mouse, screen)) else {
+        let (bytes, mode, encoding, size, history, alternate, pi) =
+            session.mouse_screen(|screen, pi_title| {
+                use vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mode};
+                // ConPTY can consume Pi's tracking sequences while still accepting SGR input.
+                let pi = pi_title && screen.alternate_screen();
+                let (mode, encoding) = if pi && screen.mouse_protocol_mode() == Mode::None {
+                    (Mode::AnyMotion, Encoding::Sgr)
+                } else {
+                    (
+                        screen.mouse_protocol_mode(),
+                        screen.mouse_protocol_encoding(),
+                    )
+                };
+                (
+                    shell_mouse(mouse, screen, mode, encoding),
+                    mode,
+                    encoding,
+                    screen.size(),
+                    screen.scrollback(),
+                    screen.alternate_screen(),
+                    pi,
+                )
+            });
+        let trace = |outcome: &str| {
+            crate::logs::mouse(format_args!(
+                "{kind:?} outer=({x},{y}) local=({},{}) body={body:?} screen={}x{} modifiers={modifiers:?} captured={captured} mode={mode:?} encoding={encoding:?} alternate={alternate} pi={pi} scrollback={history} {outcome}",
+                mouse.column, mouse.row, size.1, size.0
+            ));
+        };
+        let Some(bytes) = bytes else {
+            trace(if mode == vt100::MouseProtocolMode::None {
+                "skipped=mouse_disabled"
+            } else if history != 0 {
+                "skipped=scrollback"
+            } else if mouse.row >= size.0.get() || mouse.column >= size.1.get() {
+                "skipped=outside_screen"
+            } else {
+                "skipped=unsupported_event_or_encoding"
+            });
             return false;
         };
+        let pi_wheel = pi && matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown);
+        // Pi accelerates wheel events less than 100 ms apart. Coalesce fast
+        // Ctrl+wheel bursts instead of blocking input or building up a backlog.
+        if pi_wheel
+            && modifiers == KeyModifiers::CONTROL
+            && self.last_pi_wheel.is_some_and(|(previous, at)| {
+                previous == kind && at.elapsed() < Duration::from_millis(120)
+            })
+        {
+            trace("skipped=slow_wheel");
+            return true;
+        }
         let result = session.send(bytes);
+        if pi_wheel && result.is_ok() {
+            self.last_pi_wheel = Some((kind, Instant::now()));
+        }
+        match &result {
+            Ok(()) => trace("queued=true"),
+            Err(error) => {
+                trace("queued=false");
+                crate::logs::runtime(format_args!("mouse send error={error}"));
+            }
+        }
         if let MouseEventKind::Down(button) = mouse.kind {
             self.focus = Focus::Shell;
             if result.is_ok() {
@@ -1249,7 +1335,7 @@ impl App {
         if key.modifiers == KeyModifiers::SHIFT
             && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
         {
-            self.scroll_shell(key.code == KeyCode::PageUp, true);
+            self.scroll_shell(key.code == KeyCode::PageUp, session::Scroll::Page);
         } else if let Some(session) = self.active() {
             let bytes = shell_key(key, session.screen(|screen| screen.application_cursor()));
             if let Err(error) = session.send(bytes) {
@@ -1258,9 +1344,9 @@ impl App {
         }
     }
 
-    fn scroll_shell(&mut self, up: bool, by_page: bool) {
+    fn scroll_shell(&mut self, up: bool, step: session::Scroll) {
         if let Some(session) = self.active().filter(|session| session.ready)
-            && let Err(error) = session.scroll(up, by_page)
+            && let Err(error) = session.scroll(up, step)
         {
             self.status = Some(format!("{error:#}"));
         }

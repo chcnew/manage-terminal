@@ -78,8 +78,12 @@ pub fn shell_key(key: KeyEvent, application_cursor: bool) -> Vec<u8> {
     bytes
 }
 
-pub fn shell_mouse(mouse: MouseEvent, screen: &vt100::Screen) -> Option<Vec<u8>> {
-    let mode = screen.mouse_protocol_mode();
+pub fn shell_mouse(
+    mouse: MouseEvent,
+    screen: &vt100::Screen,
+    mode: Mode,
+    encoding: Encoding,
+) -> Option<Vec<u8>> {
     let (rows, cols) = screen.size();
     if mode == Mode::None
         || screen.scrollback() != 0
@@ -88,7 +92,6 @@ pub fn shell_mouse(mouse: MouseEvent, screen: &vt100::Screen) -> Option<Vec<u8>>
     {
         return None;
     }
-    let encoding = screen.mouse_protocol_encoding();
     let button_code = |button| match button {
         MouseButton::Left => 0,
         MouseButton::Middle => 1,

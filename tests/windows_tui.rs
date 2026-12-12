@@ -737,6 +737,47 @@ fn clicking_the_command_line_moves_the_shell_cursor() {
 }
 
 #[test]
+#[ignore = "requires NODE_EXE and PI_TUI_MODULE (absolute path to pi-tui/dist/index.js)"]
+fn pi_scrollbar_and_slow_wheel() {
+    let root = tempfile::tempdir().unwrap();
+    let node = std::env::var("NODE_EXE").unwrap().replace('\'', "''");
+    fs::write(root.path().join("check.mjs"), r#"
+import { pathToFileURL } from "node:url";
+const { ProcessTerminal, TuiAltScreen, ScrollView } = await import(pathToFileURL(process.env.PI_TUI_MODULE));
+const term = new ProcessTerminal();
+const tui = new TuiAltScreen(term, false, undefined, {wheelScrollLines: "auto"});
+tui.setLayoutRoot(new ScrollView({
+    render: () => Array.from({length: 200}, (_, i) => "sample-" + i + "!"),
+    invalidate() {}
+}, {primary: true, follow: "end", scrollbar: "auto"}));
+tui.start();
+term.setTitle("π - test");
+setTimeout(() => term.setTitle("npm version"), 100);
+setTimeout(() => process.exit(), 12000);
+"#).unwrap();
+    let mut tui = Tui::start(root.path(), Some("."));
+    tui.expect("PS ");
+    tui.send(&format!("& '{node}' check.mjs\r"));
+    tui.expect("sample-199!");
+    thread::sleep(Duration::from_millis(300));
+    // 26 visible lines: the first row moves from 174 to 173, not a page.
+    tui.send("\x1b[<80;80;15M");
+    tui.expect("sample-173!");
+    assert!(
+        !tui.screen
+            .lock()
+            .unwrap()
+            .screen()
+            .contents()
+            .contains("sample-172!")
+    );
+    tui.send("\x1b[<35;119;26M");
+    tui.expect("█");
+    tui.send("\x1b[<0;119;26M\x1b[<32;119;2M\x1b[<0;119;2m");
+    tui.expect("sample-0!");
+}
+
+#[test]
 fn mouse_wheel_scrolls_the_shell_scrollback() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join("dir")).unwrap();
@@ -744,6 +785,12 @@ fn mouse_wheel_scrolls_the_shell_scrollback() {
     tui.expect("PS ");
     tui.send("'wheel-' + 'top'; 1..100 | ForEach-Object { $_ }; 'wheel-' + 'bottom'\r");
     tui.expect("wheel-bottom");
+
+    tui.send("\x1b[<80;80;15M");
+    tui.expect("回看 1 行");
+    tui.send("\x1b[<81;80;15M");
+    tui.send("\x1b[<64;80;15M");
+    tui.expect("回看 3 行");
 
     // Wheel up over the shell pane reveals earlier output and the indicator.
     for _ in 0..30 {

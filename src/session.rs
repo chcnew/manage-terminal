@@ -69,6 +69,12 @@ impl Shell {
     }
 }
 
+pub enum Scroll {
+    Line,
+    Wheel,
+    Page,
+}
+
 pub enum Event {
     Ready,
     Ended(Result<ExitStatus>),
@@ -81,9 +87,19 @@ struct Shared {
     closing: AtomicBool,
 }
 
-struct TerminalReplies(SyncSender<Vec<u8>>);
+struct TerminalReplies {
+    input: SyncSender<Vec<u8>>,
+    pi_title: bool,
+}
 
 impl vt100::Callbacks for TerminalReplies {
+    fn set_window_title(&mut self, screen: &mut vt100::Screen, title: &[u8]) {
+        // Pi's npm version check can overwrite the title while Pi is still active.
+        self.pi_title = (self.pi_title && screen.alternate_screen())
+            || title.starts_with("π - ".as_bytes())
+            || title.starts_with(b"pi - ");
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,
@@ -105,7 +121,7 @@ impl vt100::Callbacks for TerminalReplies {
             (None, None, [[5]], 'n') => "\x1b[0n".into(),
             _ => return,
         };
-        let _ = self.0.try_send(reply.into_bytes());
+        let _ = self.input.try_send(reply.into_bytes());
     }
 }
 
@@ -132,7 +148,10 @@ impl Session {
                 NonZeroU16::new(size.rows).unwrap(),
                 NonZeroU16::new(size.cols).unwrap(),
                 2_000,
-                TerminalReplies(input.clone()),
+                TerminalReplies {
+                    input: input.clone(),
+                    pi_title: false,
+                },
             )),
             size: Mutex::new(size),
             dirty: AtomicBool::new(false),
@@ -143,7 +162,15 @@ impl Session {
         let worker = thread::Builder::new()
             .name("powershell".into())
             .spawn(move || {
+                crate::logs::runtime(format_args!("session start {}x{}", size.cols, size.rows));
                 let result = run(command, size, &worker_state, keys, &send);
+                match &result {
+                    Ok(status) => crate::logs::runtime(format_args!(
+                        "session exit code={}",
+                        status.exit_code()
+                    )),
+                    Err(error) => crate::logs::runtime(format_args!("session error={error:#}")),
+                }
                 let _ = send.send(Event::Ended(result));
             })?;
         Ok(Self {
@@ -172,7 +199,12 @@ impl Session {
         read(self.shared.parser.lock().unwrap().screen())
     }
 
-    pub fn scroll(&self, up: bool, by_page: bool) -> Result<()> {
+    pub fn mouse_screen<T>(&self, read: impl FnOnce(&vt100::Screen, bool) -> T) -> T {
+        let parser = self.shared.parser.lock().unwrap();
+        read(parser.screen(), parser.callbacks().pi_title)
+    }
+
+    pub fn scroll(&self, up: bool, step: Scroll) -> Result<()> {
         let mut parser = self.shared.parser.lock().unwrap();
         let screen = parser.screen_mut();
         if screen.alternate_screen() {
@@ -180,10 +212,10 @@ impl Session {
             // Full-screen programs keep their own history in the alternate screen.
             return self.send(if up { b"\x1b[5~" } else { b"\x1b[6~" }.to_vec());
         }
-        let lines = if by_page {
-            screen.size().0.get().saturating_sub(1).max(1) as isize
-        } else {
-            3
+        let lines = match step {
+            Scroll::Line => 1,
+            Scroll::Wheel => 3,
+            Scroll::Page => screen.size().0.get().saturating_sub(1).max(1) as isize,
         };
         let offset = screen
             .scrollback()
@@ -271,7 +303,12 @@ fn run(
                 match reader.read(&mut buf) {
                     Ok(0) => return Ok(()),
                     Ok(count) => {
-                        shared.parser.lock().unwrap().process(&buf[..count]);
+                        let mut parser = shared.parser.lock().unwrap();
+                        let was_alternate = parser.screen().alternate_screen();
+                        parser.process(&buf[..count]);
+                        if was_alternate && !parser.screen().alternate_screen() {
+                            parser.callbacks_mut().pi_title = false;
+                        }
                         shared.dirty.store(true, Ordering::Relaxed);
                     }
                     Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -294,6 +331,7 @@ fn run(
             Ok(())
         });
 
+        crate::logs::runtime(format_args!("session ready"));
         let _ = events.send(Event::Ready);
         let result = (|| -> Result<ExitStatus> {
             loop {
@@ -320,6 +358,10 @@ fn run(
                     );
                     pty.master.resize(wanted).context("无法调整终端尺寸")?;
                     shared.dirty.store(true, Ordering::Relaxed);
+                    crate::logs::runtime(format_args!(
+                        "session resize {}x{}",
+                        wanted.cols, wanted.rows
+                    ));
                     size = wanted;
                 }
                 thread::park_timeout(Duration::from_millis(25));
