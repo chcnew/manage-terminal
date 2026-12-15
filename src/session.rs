@@ -55,6 +55,7 @@ impl Shell {
 
     fn command(&self, directory: &Path) -> CommandBuilder {
         let mut command = CommandBuilder::new(&self.exe);
+        command.env_remove("MT_DESKTOP");
         command.args(["-NoLogo", "-NoProfile"]);
         command.cwd(directory);
         command

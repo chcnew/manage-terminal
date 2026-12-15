@@ -1,0 +1,49 @@
+name: Release Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check release version
+        shell: pwsh
+        run: |
+          $project = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tag = "v$($project.packages[0].version)"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $tag) {
+            throw "Expected tag $tag"
+          }
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+      - run: cargo test --locked -- --test-threads=1
+      - run: cargo build --release --locked
+      - name: Package and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "manage-terminal-$env:RELEASE_TAG-windows-x64.zip"
+          $files = 'target/release/mt.exe', 'target/release/mt-desktop.exe'
+          $version = & $files[0] --version
+          if ($version -ne "mt $($env:RELEASE_TAG.Substring(1))") { throw "Version mismatch" }
+          Compress-Archive -LiteralPath $files -DestinationPath $zip
+          Get-FileHash -Algorithm SHA256 -LiteralPath $files[0],$zip | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
+          } | Set-Content SHA256SUMS.txt -Encoding ascii
+          gh release create $env:RELEASE_TAG $files[0] $zip SHA256SUMS.txt --target $env:GITHUB_SHA --title "Manage Terminal $env:RELEASE_TAG" --generate-notes

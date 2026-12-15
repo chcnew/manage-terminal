@@ -28,6 +28,7 @@ impl Tui {
             CommandBuilder::new(env!(concat!("CARGO_BIN_EXE_", env!("CARGO_PKG_NAME"))));
         command.cwd(root);
         command.env("LOCALAPPDATA", root);
+        command.env_remove("NO_COLOR");
         // Exercise the built-in PowerShell consistently across test machines.
         command.env_remove("PATH");
         if let Some(initial) = initial {
@@ -284,12 +285,13 @@ fn clicks_the_visible_row_in_a_scrolled_history() {
 
     let mut tui = Tui::start(root.path(), None);
     tui.expect("目录 00");
-    tui.send("\x1b[F"); // End scrolls past the first nine entries.
+    tui.send("\x1b[F"); // End scrolls to the last 26 display lines.
     tui.expect("目录 34");
     tui.send("\x1b[<2;5;3M\x1b[<2;5;3m");
     tui.expect("无法访问目录");
     tui.expect(&paths[10].to_string_lossy());
     tui.click(5, 3);
+
     tui.send("\x1b[3~");
     tui.expect("已删除目录历史");
 
@@ -299,6 +301,103 @@ fn clicks_the_visible_row_in_a_scrolled_history() {
     assert_eq!(saved, paths);
     tui.send("q");
     tui.exited();
+}
+
+#[test]
+fn theme_menu_remembers_selection_and_handles_removed_schemes() {
+    let root = tempfile::tempdir().unwrap();
+    let terminal = root
+        .path()
+        .join("Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState");
+    fs::create_dir_all(&terminal).unwrap();
+    let config = terminal.join("settings.json");
+    let source = r##"{/* custom */ "schemes":[{"name":"Test Blue","background":"#123456"},{"name":"Campbell"},],}"##;
+    fs::write(&config, source).unwrap();
+    let settings = root.path().join("manage-terminal/settings.json");
+    let mut tui = Tui::start(root.path(), None);
+    tui.expect("F9 主题");
+    tui.send("\x1b[20~");
+    tui.expect("● 跟随 PowerShell");
+    tui.expect("Test Blue");
+    let background = |tui: &Tui| {
+        tui.screen
+            .lock()
+            .unwrap()
+            .screen()
+            .cell(0, 0)
+            .unwrap()
+            .bgcolor()
+    };
+    let original = background(&tui);
+    let wait_color = |tui: &Tui, expected| {
+        let start = Instant::now();
+        while background(tui) != expected && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(background(tui), expected);
+    };
+    let blue = vt100::Color::Rgb(0x12, 0x34, 0x56);
+    tui.send("\x1b[B");
+    wait_color(&tui, blue);
+    assert!(!settings.exists());
+    tui.send("\r");
+    tui.expect("主题已保存");
+    wait_color(&tui, blue);
+    let saved = fs::read_to_string(&settings).unwrap();
+    assert!(saved.contains("Test Blue"));
+    tui.send("\x1b[20~");
+    tui.expect("● Test Blue");
+    tui.send("\x1b[A");
+    wait_color(&tui, original);
+    tui.send("\x1b");
+    wait_color(&tui, blue);
+    tui.expect("最近目录");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), saved);
+    assert_eq!(fs::read_to_string(&config).unwrap(), source);
+    fs::write(&config, "{}").unwrap();
+    tui.send("\x1b[20~");
+    tui.expect("● 跟随 PowerShell");
+    tui.send("\x1b");
+    thread::sleep(Duration::from_millis(100));
+    tui.send("q");
+    tui.exited();
+}
+
+#[test]
+fn manual_directory_order_survives_open_and_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("manage-terminal");
+    fs::create_dir(&store).unwrap();
+    fs::create_dir(root.path().join("Alpha")).unwrap();
+    fs::create_dir(root.path().join("Beta")).unwrap();
+    let paths = [root.path().join("Alpha"), root.path().join("Beta")];
+    fs::write(
+        store.join("history.json"),
+        serde_json::to_vec(&paths).unwrap(),
+    )
+    .unwrap();
+    let mut tui = Tui::start(root.path(), None);
+    tui.expect(">   1 ");
+    tui.send("\x1b[1;2B");
+    tui.expect(">   2 ");
+    tui.send("\x1b[1;2A");
+    tui.expect(">   1 ");
+    tui.send("\x1b[1;2B");
+    tui.expect(">   2 ");
+    tui.send("\r");
+    tui.expect("Alpha>");
+    tui.send("exit\r");
+    tui.expect("PowerShell 已退出");
+    tui.send("q");
+    tui.exited();
+    let mut restarted = Tui::start(root.path(), None);
+    restarted.expect(">   1 ");
+    restarted.send("\r");
+    restarted.expect("Beta>");
+    restarted.send("exit\r");
+    restarted.expect("PowerShell 已退出");
+    restarted.send("q");
+    restarted.exited();
 }
 
 #[test]
@@ -366,7 +465,7 @@ fn title_button_can_cancel_minimize_and_close_the_current_shell() {
 
     tui.click(59, 1);
     tui.expect("确定关闭当前会话？");
-    tui.expect("> 最小化");
+    tui.expect("> 关闭");
     tui.expect("  取消");
     tui.click(43, 15); // 取消
     tui.send("$memo + '-kept'\r");
@@ -397,8 +496,8 @@ fn title_button_can_cancel_minimize_and_close_the_current_shell() {
     tui.expect("original-session-restored");
 
     tui.click(59, 1);
-    tui.expect("> 最小化");
-    tui.click(43, 14); // 关闭
+    tui.expect("> 关闭");
+    tui.send("\r");
     tui.expect("选择目录后按 Enter 打开");
     tui.expect("Del 删除");
     let deadline = Instant::now() + Duration::from_secs(12);
@@ -586,6 +685,11 @@ fn double_click_opens_history_and_the_sidebar_toggle_keeps_live_sessions() {
     tui.expect("最近目录");
     tui.send("for ($i = 0; $i -lt 100 -and $Host.UI.RawUI.WindowSize.Width -ne 82; $i++) { Start-Sleep -Milliseconds 20 }; \"$($Host.UI.RawUI.WindowSize.Width)-$memo\"\r");
     tui.expect("82-kept-session");
+    tui.click(32, 1);
+    tui.expect("展开目录");
+    tui.expect("展开目录 Windows PowerShell [X]");
+    tui.click(5, 1);
+    tui.expect("最近目录");
 
     tui.resize(60, 20);
     tui.expect("显示目录");
@@ -617,10 +721,31 @@ fn expanded_tree_switches_and_renames_terminals_in_one_directory() {
     tui.expect("Windows PowerShell 2/2");
     tui.send("$memo = 'second-' + 'terminal'; $memo\r");
     tui.expect("second-terminal");
+    let row_background = |row| {
+        tui.screen
+            .lock()
+            .unwrap()
+            .screen()
+            .cell(row, 7)
+            .unwrap()
+            .bgcolor()
+    };
+    let highlight = row_background(3);
+    assert_ne!(highlight, row_background(2));
 
     // Clicking the first terminal's row switches back to it.
     tui.click(10, 3);
     tui.expect("Windows PowerShell 1/2");
+    assert_eq!(
+        tui.screen
+            .lock()
+            .unwrap()
+            .screen()
+            .cell(2, 7)
+            .unwrap()
+            .bgcolor(),
+        highlight
+    );
     tui.send("$memo + '-again'\r");
     tui.expect("first-terminal-again");
 

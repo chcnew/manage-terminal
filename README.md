@@ -4,6 +4,12 @@
 
 ## 启动
 
+运行 `mt.exe --version` 或 `mt.exe -V` 查看版本。桌面版请从 [GitHub Releases](https://github.com/chcnew/manage-terminal/releases/latest) 下载 Windows x64 ZIP，解压后运行 `mt-desktop.exe`。只在已有终端使用时也可以单独下载 `mt.exe`。
+
+桌面快捷方式指向与 `mt.exe` 同目录的 `mt-desktop.exe`。它使用 Windows Terminal 的 Windows PowerShell 配置打开独立窗口，窗口大小遵循 Windows Terminal 的启动设置。手动运行 `mt.exe` 时沿用当前窗口的大小和配色。
+
+按 `F9` 打开主题设置，使用 ↑↓ 实时预览，Enter 应用并保存，Esc 恢复打开菜单前的配色。● 标记已保存的选项。配色仅作用于 mt 界面及内嵌终端的默认色和 16 色，来源为 Windows Terminal 的内置方案和本机自定义方案。桌面启动器会读取 `%LOCALAPPDATA%\manage-terminal\settings.json` 中的选择，方案失效时跟随宿主配色。
+
 在 Windows Terminal 中打开 PowerShell，从项目根目录运行已构建的 `mt.exe`：
 
 ```powershell
@@ -12,7 +18,7 @@
 .\target\release\mt.exe "D:\工作区\项目 A"      # 打开指定目录
 ```
 
-首次打开时，按 `a` 输入目录。可以粘贴绝对路径，也可以输入相对于管理器启动目录的路径。成功打开后，目录会出现在历史顶部。
+首次打开时，按 `a` 输入目录。可以粘贴绝对路径，也可以输入相对于管理器启动目录的路径。默认按最近打开的时间排列。首次手动移动目录后，程序会保存自定义顺序，新目录追加到末尾。
 
 把鼠标停在左侧被截断的路径上，可以查看换行后的完整路径。提示框装不下时，可用滚轮翻看。
 
@@ -20,9 +26,11 @@
 
 | 位置 | 按键 | 操作 |
 | --- | --- | --- |
+| 两侧 | `F9` | 实时预览、应用和保存主题 |
 | 两侧 | `F6` | 在目录列表和 PowerShell 之间切换 |
-| 两侧 | `Ctrl+F6` 或点击底部「隐藏目录 / 显示目录」 | 切换目录侧边栏，隐藏时 PowerShell 占用整行宽度 |
+| 两侧 | 点击顶部「‹ 收起 / › 展开目录」、底部「隐藏目录 / 显示目录」或按 `Ctrl+F6` | 切换目录侧边栏，隐藏时 PowerShell 占用整行宽度 |
 | 目录列表 | 鼠标双击，或选中后按 `Enter` | 打开目录或恢复已有会话 |
+| 目录列表 | `Shift+↑` / `Shift+↓` | 将选中的目录和它的终端一起上移或下移，序号自动更新 |
 | 目录列表 | 鼠标右键单击 | 在 Windows 文件资源管理器中打开该行的目录。右键单击终端行可打开它所属的目录 |
 | 目录列表 | `/` | 按项目名或路径片段筛选目录，`↑↓` 选结果，`Enter` 打开或恢复会话，`Esc` 取消 |
 | 目录列表 | `a` | 输入新目录，`Ctrl+V` 粘贴，`Enter` 打开，`Esc` 取消 |
@@ -50,7 +58,7 @@
 
 终端可以命名：在终端行按 `r`，或在 PowerShell 里按 `F2`，输入名字后 `Enter` 确认，留空恢复默认「终端 N」。名字显示在左侧终端行和 PowerShell 标题上；多个终端时标题附带「2/3」这样的编号。终端行按 `Del` 或 `x` 打开关闭/最小化弹窗。
 
-右侧终端收到每次 `Esc`，包括快速连按。按 `Ctrl+F8` 或点击 `[X]` 打开会话菜单，默认选中「最小化」。最小化的会话继续在后台运行，从左侧选中对应目录并按 `Enter` 即可恢复。也可在目录列表按 `x` 打开同一个弹窗。
+右侧终端收到每次 `Esc`，包括快速连按。点击右侧标题旁的 `[X]` 默认选中「关闭」，按 `Enter` 确认。按 `Ctrl+F8` 或在目录列表按 `x` 打开菜单时默认选中「最小化」。最小化的会话继续在后台运行，从左侧选中对应目录并按 `Enter` 即可恢复。
 
 通过右下角「退出」或在目录列表按 `q`，程序会检查包括最小化在内的会话。退出弹窗里的「关闭」会结束这些会话。Windows Terminal 窗口或标签页自带的关闭按钮由宿主管理，宿主关闭时会结束其中的程序和会话。[Windows ConPTY 的关闭行为](https://learn.microsoft.com/en-us/windows/console/closepseudoconsole)
 
@@ -103,3 +111,9 @@ cargo clippy --locked --all-targets
 ```
 
 可执行文件位于 `target\release\mt.exe`。
+
+桌面版可安装在 `%LOCALAPPDATA%\Programs\manage-terminal`。更新时将 `mt.exe` 和 `mt-desktop.exe` 一起复制到该目录，桌面快捷方式指向其中的 `mt-desktop.exe`。
+
+## 发布
+
+修改 `Cargo.toml` 中的版本，运行 `cargo check` 更新 `Cargo.lock`，将改动提交并推送至 `master`。在 [Actions → Release Windows](https://github.com/chcnew/manage-terminal/actions/workflows/release.yml) 点击 **Run workflow**，选择 `master` 运行。也可推送与版本匹配的 `vX.Y.Z` 标签触发。流程测试并构建 Windows x64 版本，发布单文件、桌面 ZIP 和 SHA-256 校验文件。

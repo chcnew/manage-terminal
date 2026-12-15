@@ -18,7 +18,7 @@ use ratatui::{
 
 use crate::{
     MouseCapture,
-    history::{self, History},
+    history::{self, Change, History},
     input::{PathInput, shell_key, shell_mouse},
     session::{self, Session},
     ui,
@@ -33,6 +33,7 @@ pub enum Focus {
 }
 
 pub enum Modal {
+    Themes(crate::themes::Themes),
     Path(PathInput),
     Rename(PathInput),
     Search(DirectorySearch),
@@ -176,6 +177,7 @@ impl ShellSelection {
 }
 
 pub struct App {
+    pub palette: Option<crate::themes::Palette>,
     store: History,
     last_directory_click: Option<(PathBuf, u16, Instant)>,
     last_pi_wheel: Option<(MouseEventKind, Instant)>,
@@ -200,6 +202,7 @@ impl App {
         };
         Self {
             store,
+            palette: None,
             last_directory_click: None,
             last_pi_wheel: None,
             shell_selection: None,
@@ -327,6 +330,13 @@ impl App {
                 let frame = terminal.draw(|frame| {
                     self.resize(frame.area());
                     ui::draw(frame, &self, &mut list, visible_tooltip);
+                    let palette = match &self.modal {
+                        Some(Modal::Themes(themes)) => themes.palette(),
+                        _ => self.palette,
+                    };
+                    if let Some(palette) = palette {
+                        palette.apply(frame.buffer_mut());
+                    }
                 })?;
                 area = frame.area;
                 tooltip_shown = visible_tooltip.is_some();
@@ -637,7 +647,12 @@ impl App {
                 self.modal = None;
                 return self.request_quit();
             }
-            if ui::sidebar_button(area).contains(position) {
+            if ui::sidebar_button(area).contains(position)
+                || self
+                    .layout(area)
+                    .sidebar_toggle()
+                    .is_some_and(|(button, _)| button.contains(position))
+            {
                 self.modal = None;
                 self.toggle_sidebar(area);
                 return false;
@@ -678,10 +693,10 @@ impl App {
 
         let layout = self.layout(area);
         if let Some((pane, _)) = layout.shell.zip(self.active())
-            && ui::shell_close_button(pane, &ui::shell_title(self))
+            && ui::shell_close_button(pane, &layout.shell_title(self))
                 .is_some_and(|button| button.contains(position))
         {
-            self.open_session_actions();
+            self.open_session_actions(SessionAction::Close);
             return false;
         }
 
@@ -824,7 +839,7 @@ impl App {
                         session.remember
                     };
                     if remember {
-                        self.update_history(&path, true);
+                        self.update_history(&path, Change::Remember);
                     }
                 }
                 session::Event::Ended(result) => {
@@ -884,7 +899,10 @@ impl App {
                         *slot -= 1;
                     }
                     if remaining == 0
-                        && self.selected.as_ref().is_some_and(|row| row.path() == &path)
+                        && self
+                            .selected
+                            .as_ref()
+                            .is_some_and(|row| row.path() == &path)
                         && !self.history.contains(&path)
                     {
                         self.select_index(selected_index);
@@ -906,8 +924,8 @@ impl App {
         })
     }
 
-    fn update_history(&mut self, path: &Path, remember: bool) -> bool {
-        match self.store.update(path, remember) {
+    fn update_history(&mut self, path: &Path, change: Change) -> bool {
+        match self.store.update(path, change) {
             Ok(history) => {
                 self.history = history;
                 true
@@ -953,7 +971,7 @@ impl App {
             session.resize(body);
             session.remember |= remember;
             if remember && session.ready {
-                self.update_history(&path, true);
+                self.update_history(&path, Change::Remember);
             }
             index
         } else {
@@ -1027,13 +1045,13 @@ impl App {
             .is_some_and(|session| !session.closing())
         {
             self.current = Some((path, index));
-            self.open_session_actions();
+            self.open_session_actions(SessionAction::Minimize);
         }
     }
 
-    fn open_session_actions(&mut self) {
+    fn open_session_actions(&mut self, default_action: SessionAction) {
         if self.active().is_some_and(|session| !session.closing()) {
-            self.modal = Some(Modal::Session(SessionAction::Minimize));
+            self.modal = Some(Modal::Session(default_action));
         }
     }
 
@@ -1106,19 +1124,45 @@ impl App {
             }
             return false;
         }
+        if key.code == KeyCode::F(9) && key.modifiers.is_empty() && self.modal.is_none() {
+            if key.kind == KeyEventKind::Press {
+                self.modal = Some(Modal::Themes(crate::themes::Themes::load()));
+            }
+            return false;
+        }
         if key.code == KeyCode::F(8)
             && key.modifiers == KeyModifiers::CONTROL
             && self.modal.is_none()
             && self.focus == Focus::Shell
         {
             if key.kind == KeyEventKind::Press {
-                self.open_session_actions();
+                self.open_session_actions(SessionAction::Minimize);
             }
             return false;
         }
         if let Some(modal) = self.modal.take() {
             match (modal, key.code) {
                 (_, KeyCode::Esc) => {}
+                (Modal::Themes(themes), KeyCode::Enter) if key.kind == KeyEventKind::Press => {
+                    self.status = Some(match themes.save() {
+                        Ok(()) => {
+                            self.palette = themes.palette();
+                            "主题已保存并应用".into()
+                        }
+                        Err(error) => format!("无法保存主题  {error:#}"),
+                    });
+                }
+                (Modal::Themes(mut themes), code) => {
+                    let last = themes.names.len() - 1;
+                    match code {
+                        KeyCode::Up => themes.selected = themes.selected.saturating_sub(1),
+                        KeyCode::Down => themes.selected = (themes.selected + 1).min(last),
+                        KeyCode::Home => themes.selected = 0,
+                        KeyCode::End => themes.selected = last,
+                        _ => {}
+                    }
+                    self.modal = Some(Modal::Themes(themes));
+                }
                 (Modal::Quit(action), KeyCode::Enter) if key.kind == KeyEventKind::Press => {
                     return action == QuitAction::Close;
                 }
@@ -1215,6 +1259,17 @@ impl App {
             .position(|row| Some(row) == self.selected.as_ref())
             .unwrap_or(0);
         match key.code {
+            KeyCode::Up | KeyCode::Down if key.modifiers == KeyModifiers::SHIFT => {
+                if let Some(row) = self.selected.clone() {
+                    let change = if key.code == KeyCode::Up {
+                        Change::MoveUp
+                    } else {
+                        Change::MoveDown
+                    };
+                    self.last_directory_click = None;
+                    self.update_history(row.path(), change);
+                }
+            }
             KeyCode::Up => self.select_index(index.saturating_sub(1)),
             KeyCode::Down => self.select_index(index + 1),
             KeyCode::Home => self.select_index(0),
@@ -1261,7 +1316,7 @@ impl App {
             KeyCode::Delete => match self.selected.clone() {
                 Some(Row::Directory(path)) if self.history.contains(&path) => {
                     self.status = None;
-                    if self.update_history(&path, false) {
+                    if self.update_history(&path, Change::Remove) {
                         if let Some(sessions) = self.sessions.get_mut(&path) {
                             for session in sessions {
                                 session.remember = false;
@@ -1296,7 +1351,7 @@ impl App {
             }
             KeyCode::Char('x') if key.modifiers.is_empty() => match self.selected.clone() {
                 Some(Row::Terminal(path, index)) => self.request_close_terminal(path, index),
-                _ => self.open_session_actions(),
+                _ => self.open_session_actions(SessionAction::Minimize),
             },
             KeyCode::Char('q') if key.modifiers.is_empty() => {
                 return self.request_quit();

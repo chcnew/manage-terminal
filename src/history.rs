@@ -7,6 +7,20 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use tempfile::NamedTempFile;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum SavedHistory {
+    Recent(Vec<PathBuf>),
+    Manual { order: Vec<PathBuf> },
+}
+
+pub enum Change {
+    Remember,
+    Remove,
+    MoveUp,
+    MoveDown,
+}
+
 pub fn directory(path: &Path) -> Result<PathBuf> {
     ensure!(!path.as_os_str().is_empty(), "请输入目录路径");
     let path =
@@ -32,16 +46,24 @@ impl History {
     }
 
     pub fn read(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.load()?.0)
+    }
+
+    fn load(&self) -> Result<(Vec<PathBuf>, bool)> {
         let file = self.root()?.join("history.json");
         match fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(|saved| match saved {
+                    SavedHistory::Recent(paths) => (paths, false),
+                    SavedHistory::Manual { order } => (order, true),
+                })
                 .with_context(|| format!("历史格式无效 {}", file.display())),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok((Vec::new(), false)),
             Err(error) => Err(error).with_context(|| format!("无法读取历史 {}", file.display())),
         }
     }
 
-    pub fn update(&self, path: &Path, remember: bool) -> Result<Vec<PathBuf>> {
+    pub fn update(&self, path: &Path, change: Change) -> Result<Vec<PathBuf>> {
         let root = self.root()?;
         fs::create_dir_all(root)?;
         let lock = fs::File::options()
@@ -52,13 +74,45 @@ impl History {
             .open(root.join("history.lock"))?;
         lock.lock()?;
 
-        let mut paths = self.read()?;
-        paths.retain(|entry| entry != path);
-        if remember {
-            paths.insert(0, path.to_owned());
+        let (mut paths, mut manual) = self.load()?;
+        match change {
+            Change::Remember if manual => {
+                if paths.iter().any(|entry| entry == path) {
+                    return Ok(paths);
+                }
+                paths.push(path.to_owned());
+            }
+            Change::Remember => {
+                paths.retain(|entry| entry != path);
+                paths.insert(0, path.to_owned());
+            }
+            Change::Remove => paths.retain(|entry| entry != path),
+            Change::MoveUp | Change::MoveDown => {
+                let index = paths
+                    .iter()
+                    .position(|entry| entry == path)
+                    .context("只能移动已保存的目录")?;
+                let target = if matches!(change, Change::MoveUp) {
+                    index.saturating_sub(1)
+                } else {
+                    (index + 1).min(paths.len() - 1)
+                };
+                if index == target {
+                    return Ok(paths);
+                }
+                paths.swap(index, target);
+                manual = true;
+            }
         }
         let mut temp = NamedTempFile::new_in(root)?;
-        serde_json::to_writer_pretty(temp.as_file_mut(), &paths)?;
+        let saved = if manual {
+            SavedHistory::Manual {
+                order: paths.clone(),
+            }
+        } else {
+            SavedHistory::Recent(paths.clone())
+        };
+        serde_json::to_writer_pretty(temp.as_file_mut(), &saved)?;
         temp.write_all(b"\n")?;
         temp.as_file().sync_all()?;
         temp.persist(root.join("history.json"))?;
