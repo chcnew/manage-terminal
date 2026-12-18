@@ -21,7 +21,7 @@ use crate::session::Session;
 const ACCENT: Color = Color::LightCyan;
 const SECONDARY: Color = Color::Reset;
 const ERROR: Color = Color::LightYellow;
-const BUTTON: Color = Color::Black;
+pub(crate) const BUTTON: Color = Color::Black;
 const ACTIVE_ROW: Color = Color::Blue;
 const SIDEBAR_BUTTON_WITH_SHORTCUT: u16 = 18;
 
@@ -544,11 +544,20 @@ pub fn draw(
             "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录  滚轮/Shift+PgUp 回看  F2 命名  exit 关闭"
         }
     };
-    let shortcuts = if search.is_none() && shortcuts.width() + 9 <= usize::from(hints.width) {
+    let mut shortcuts = if search.is_none() && shortcuts.width() + 9 <= usize::from(hints.width) {
         format!("{shortcuts}  F9 主题")
     } else {
         shortcuts.to_owned()
     };
+    let wheel_hint = "  Ctrl/Alt+滚轮 1/5行";
+    if app.focus == Focus::Shell
+        && shortcuts.width() + wheel_hint.width() <= usize::from(hints.width)
+        && app
+            .active()
+            .is_some_and(|session| session.screen(|screen| !screen.alternate_screen()))
+    {
+        shortcuts.push_str(wheel_hint);
+    }
     frame.render_widget(Paragraph::new(shortcuts).fg(SECONDARY), hints);
     let sidebar_label = match (sidebar.width, layout.history.is_some()) {
         (SIDEBAR_BUTTON_WITH_SHORTCUT, true) => " Ctrl+F6 隐藏目录 ",

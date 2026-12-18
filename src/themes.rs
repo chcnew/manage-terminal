@@ -47,7 +47,18 @@ impl Palette {
     }
 
     pub fn apply(&self, buffer: &mut Buffer) {
+        let brightness = |color| match color {
+            Color::Rgb(r, g, b) => 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b),
+            _ => unreachable!("palette entries are RGB"),
+        };
+        let light = brightness(self.0[1]) > brightness(self.0[0]);
         for cell in &mut buffer.content {
+            // Shell ANSI black is Indexed(0), distinct from the UI button background.
+            if light && cell.bg == crate::ui::BUTTON {
+                cell.fg = self.0[0];
+                cell.bg = self.0[1];
+                continue;
+            }
             cell.fg = self.resolve(cell.fg, 0);
             cell.bg = self.resolve(cell.bg, 1);
         }
@@ -170,5 +181,43 @@ impl Themes {
         temp.as_file().sync_all()?;
         temp.persist(path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn light_buttons_blend_into_footer_without_recoloring_shell_black() {
+        let builtins: BTreeMap<String, [String; 18]> =
+            serde_json::from_str(include_str!("palettes.json")).unwrap();
+        for name in [
+            "Solarized Light",
+            "One Half Light",
+            "Tango Light",
+            "Campbell Powershell",
+        ] {
+            let palette = Palette(builtins[name].each_ref().map(|hex| rgb(hex).unwrap()));
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
+            buffer[(1, 0)]
+                .set_fg(Color::LightCyan)
+                .set_bg(crate::ui::BUTTON);
+            buffer[(2, 0)]
+                .set_fg(Color::White)
+                .set_bg(crate::ui::BUTTON);
+            buffer[(3, 0)].set_bg(Color::Indexed(0));
+            palette.apply(&mut buffer);
+
+            if name.ends_with("Light") {
+                assert_eq!(buffer[(1, 0)], buffer[(0, 0)], "{name}");
+                assert_eq!(buffer[(2, 0)], buffer[(0, 0)], "{name}");
+            } else {
+                assert_eq!(buffer[(1, 0)].bg, palette.0[2]);
+                assert_eq!(buffer[(2, 0)].fg, palette.0[17]);
+            }
+            assert_eq!(buffer[(3, 0)].bg, palette.0[2], "{name}");
+        }
     }
 }

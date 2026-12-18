@@ -71,8 +71,7 @@ impl Shell {
 }
 
 pub enum Scroll {
-    Line,
-    Wheel,
+    Lines(u8),
     Page,
 }
 
@@ -214,8 +213,7 @@ impl Session {
             return self.send(if up { b"\x1b[5~" } else { b"\x1b[6~" }.to_vec());
         }
         let lines = match step {
-            Scroll::Line => 1,
-            Scroll::Wheel => 3,
+            Scroll::Lines(lines) => isize::from(lines),
             Scroll::Page => screen.size().0.get().saturating_sub(1).max(1) as isize,
         };
         let offset = screen

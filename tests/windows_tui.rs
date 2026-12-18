@@ -916,6 +916,10 @@ fn mouse_wheel_scrolls_the_shell_scrollback() {
     tui.send("\x1b[<81;80;15M");
     tui.send("\x1b[<64;80;15M");
     tui.expect("回看 3 行");
+    tui.send("\x1b[<72;80;15M"); // Alt + wheel up
+    tui.expect("回看 8 行");
+    tui.send("\x1b[<73;80;15M"); // Alt + wheel down
+    tui.expect("回看 3 行");
 
     // Wheel up over the shell pane reveals earlier output and the indicator.
     for _ in 0..30 {

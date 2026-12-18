@@ -418,11 +418,13 @@ impl App {
                     continue;
                 }
                 Event::Mouse(mouse)
-                    if matches!(mouse.modifiers, KeyModifiers::NONE | KeyModifiers::CONTROL)
-                        && matches!(
-                            mouse.kind,
-                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                        ) =>
+                    if matches!(
+                        mouse.modifiers,
+                        KeyModifiers::NONE | KeyModifiers::CONTROL | KeyModifiers::ALT
+                    ) && matches!(
+                        mouse.kind,
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    ) =>
                 {
                     self.last_directory_click = None;
                     let up = mouse.kind == MouseEventKind::ScrollUp;
@@ -432,14 +434,16 @@ impl App {
                     {
                         self.shell_selection = None;
                         tooltip = None;
-                        let step = if mouse.modifiers == KeyModifiers::CONTROL {
-                            session::Scroll::Line
-                        } else {
-                            session::Scroll::Wheel
+                        let lines = match mouse.modifiers {
+                            KeyModifiers::CONTROL => 1,
+                            KeyModifiers::ALT => 5,
+                            _ => 3,
                         };
-                        self.scroll_shell(up, step);
+                        self.scroll_shell(up, session::Scroll::Lines(lines));
                         redraw = true;
-                    } else if let Some(tip) = tooltip.as_mut().filter(|tip| tip.ready()) {
+                    } else if mouse.modifiers != KeyModifiers::ALT
+                        && let Some(tip) = tooltip.as_mut().filter(|tip| tip.ready())
+                    {
                         tip.scroll(if up { -3 } else { 3 });
                         redraw = true;
                     }
