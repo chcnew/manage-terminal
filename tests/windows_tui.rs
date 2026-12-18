@@ -364,6 +364,36 @@ fn theme_menu_remembers_selection_and_handles_removed_schemes() {
 }
 
 #[test]
+fn selected_directory_uses_one_color_across_path_and_status() {
+    for theme in ["One Half Light", "One Half Dark"] {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("manage-terminal");
+        fs::create_dir(&store).unwrap();
+        fs::write(
+            store.join("settings.json"),
+            format!(r#"{{"theme":"{theme}"}}"#),
+        )
+        .unwrap();
+        let mut tui = Tui::start(root.path(), Some("."));
+        tui.expect("PS ");
+        tui.send("\x1b[17~");
+        tui.expect("Del 删除");
+        let view = tui.screen.lock().unwrap();
+        let screen = view.screen();
+        let selected = screen.cell(1, 1).unwrap();
+        assert_ne!(selected.bgcolor(), screen.cell(2, 1).unwrap().bgcolor());
+        for col in 1..35 {
+            let cell = screen.cell(1, col).unwrap();
+            if !cell.is_wide_continuation() {
+                assert!(!cell.inverse(), "{theme} column {col}");
+                assert_eq!(cell.bgcolor(), selected.bgcolor(), "{theme} column {col}");
+                assert_eq!(cell.fgcolor(), selected.fgcolor(), "{theme} column {col}");
+            }
+        }
+    }
+}
+
+#[test]
 fn manual_directory_order_survives_open_and_restart() {
     let root = tempfile::tempdir().unwrap();
     let store = root.path().join("manage-terminal");
@@ -520,6 +550,68 @@ fn title_button_can_cancel_minimize_and_close_the_current_shell() {
     tui.expect("PowerShell 已退出");
     tui.send("q");
     tui.exited();
+}
+
+#[test]
+fn sidebar_drag_resizes_live_shell_and_preserves_toggle() {
+    fn check_divider(tui: &Tui, x: u16) {
+        let view = tui.screen.lock().unwrap();
+        let screen = view.screen();
+        for (row, joint) in [(0, "┬"), (27, "┴")] {
+            assert_eq!(screen.cell(row, x - 1).unwrap().contents(), "─");
+            assert_eq!(screen.cell(row, x).unwrap().contents(), joint);
+            let bridge = screen.cell(row, x + 1).unwrap();
+            assert_eq!(bridge.contents(), "─");
+            assert_eq!(bridge.fgcolor(), screen.cell(row, x + 2).unwrap().fgcolor());
+        }
+        for row in 1..27 {
+            assert_eq!(screen.cell(row, x).unwrap().contents(), "│");
+            assert!(
+                screen
+                    .cell(row, x + 1)
+                    .unwrap()
+                    .contents()
+                    .trim()
+                    .is_empty()
+            );
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = Tui::start(root.path(), Some("."));
+    tui.expect("PS ");
+    check_divider(&tui, 35);
+    let divider_color = |tui: &Tui| {
+        tui.screen
+            .lock()
+            .unwrap()
+            .screen()
+            .cell(5, 35)
+            .unwrap()
+            .fgcolor()
+    };
+    let idle = divider_color(&tui);
+    tui.send("\x1b[<35;36;6M");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while divider_color(&tui) == idle {
+        assert!(
+            Instant::now() < deadline,
+            "divider did not highlight on hover"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+    check_divider(&tui, 35);
+    // Grab the second gutter column and move ten columns to the right.
+    tui.send("\x1b[<0;37;6M\x1b[<32;47;6M\x1b[<0;47;6m");
+    tui.send("'width=' + $Host.UI.RawUI.WindowSize.Width\r");
+    tui.expect("width=72");
+    check_divider(&tui, 45);
+    tui.click(42, 1);
+    tui.expect("展开目录");
+    tui.click(5, 1);
+    tui.expect("最近目录");
+    tui.send("'restored=' + $Host.UI.RawUI.WindowSize.Width\r");
+    tui.expect("restored=72");
+    check_divider(&tui, 45);
 }
 
 #[test]
@@ -721,6 +813,16 @@ fn expanded_tree_switches_and_renames_terminals_in_one_directory() {
     tui.expect("Windows PowerShell 2/2");
     tui.send("$memo = 'second-' + 'terminal'; $memo\r");
     tui.expect("second-terminal");
+    tui.expect("📂");
+    {
+        let view = tui.screen.lock().unwrap();
+        let screen = view.screen();
+        assert_eq!(screen.cell(3, 9).unwrap().contents(), "*");
+        for row in [2, 3] {
+            assert_eq!(screen.cell(row, 11).unwrap().contents(), "💻");
+            assert_eq!(screen.cell(row, 14).unwrap().contents(), "终");
+        }
+    }
     let row_background = |row| {
         tui.screen
             .lock()
@@ -761,6 +863,7 @@ fn expanded_tree_switches_and_renames_terminals_in_one_directory() {
     // The +/- control is distinct from the > selection marker.
     tui.click(4, 2);
     tui.expect("> + ");
+    tui.expect("📁");
     tui.click(4, 2);
     tui.expect("> - ");
     tui.click(4, 2);

@@ -23,6 +23,11 @@ const SECONDARY: Color = Color::Reset;
 const ERROR: Color = Color::LightYellow;
 pub(crate) const BUTTON: Color = Color::Black;
 const ACTIVE_ROW: Color = Color::Blue;
+const ROW_SELECTOR: &str = "> ";
+const FOLDER_ICON: &str = "📁 ";
+const OPEN_FOLDER_ICON: &str = "📂 ";
+const TERMINAL_ICON: &str = "💻 ";
+const TERMINAL_INDENT: &str = "      "; // Two disclosure columns plus four spaces.
 const SIDEBAR_BUTTON_WITH_SHORTCUT: u16 = 18;
 
 pub struct Layout {
@@ -62,7 +67,17 @@ impl Layout {
         title
     }
 
-    pub fn new(area: Rect, focus: Focus, sidebar_hidden: bool) -> Self {
+    pub fn divider(&self) -> Option<Rect> {
+        let shell = self.shell?;
+        let history = self.history?;
+        Some(Rect::new(history.right() - 1, shell.y, 2, shell.height))
+    }
+
+    pub fn sidebar_width(total: u16, requested: u16) -> u16 {
+        requested.clamp(25, total.saturating_sub(42).max(25))
+    }
+
+    pub fn new(area: Rect, focus: Focus, sidebar_hidden: bool, width: Option<u16>) -> Self {
         let footer_height = area.height.min(2);
         let content = Rect::new(area.x, area.y, area.width, area.height - footer_height);
         let bottom = content.bottom();
@@ -76,7 +91,8 @@ impl Layout {
         let (history, shell) = if sidebar_hidden {
             (None, Some(content))
         } else if content.width >= 80 && content.height >= 8 {
-            let side = (content.width / 10 * 3).clamp(25, 42);
+            let default_width = (content.width / 10 * 3).min(42);
+            let side = Self::sidebar_width(content.width, width.unwrap_or(default_width));
             (
                 Some(Rect::new(content.x, content.y, side, content.height)),
                 Some(Rect::new(
@@ -342,7 +358,7 @@ fn number_width(rows: &[Row]) -> usize {
 
 fn history_path_width(body: Rect, suffix: &str, digits: usize) -> usize {
     // The selection marker and the expand/collapse control each occupy two cells.
-    usize::from(body.width).saturating_sub(5 + digits + suffix.width())
+    usize::from(body.width).saturating_sub(5 + digits + FOLDER_ICON.width() + suffix.width())
 }
 
 pub fn draw(
@@ -416,15 +432,15 @@ pub fn draw(
                 });
                 let item = match row {
                     Row::Directory(path) => {
-                        let disclosure = match app.sessions.get(path) {
+                        let (disclosure, icon) = match app.sessions.get(path) {
                             Some(sessions) if search.is_none() && !sessions.is_empty() => {
                                 if app.expanded.contains(path) {
-                                    "- "
+                                    ("- ", OPEN_FOLDER_ICON)
                                 } else {
-                                    "+ "
+                                    ("+ ", FOLDER_ICON)
                                 }
                             }
-                            _ => "  ",
+                            _ => ("  ", FOLDER_ICON),
                         };
                         let active = app
                             .current
@@ -444,6 +460,7 @@ pub fn draw(
                                 format!("{number:>digits$} "),
                                 Style::default().fg(SECONDARY),
                             ),
+                            Span::raw(icon),
                             Span::styled(fit(&path.to_string_lossy(), width), style),
                             Span::styled(suffix, Style::default().fg(SECONDARY)),
                         ]))
@@ -458,10 +475,17 @@ pub fn draw(
                         } else {
                             ""
                         };
-                        let width = usize::from(inner.width).saturating_sub(6 + suffix.width());
+                        let width = usize::from(inner.width).saturating_sub(
+                            ROW_SELECTOR.width()
+                                + TERMINAL_INDENT.width()
+                                + marker.width()
+                                + TERMINAL_ICON.width()
+                                + suffix.width(),
+                        );
                         ListItem::new(Line::from(vec![
-                            Span::raw("  "),
+                            Span::raw(TERMINAL_INDENT),
                             Span::styled(marker, Style::default().fg(ACCENT)),
+                            Span::raw(TERMINAL_ICON),
                             Span::raw(fit(&terminal_name(session, *index), width)),
                             Span::styled(suffix, Style::default().fg(SECONDARY)),
                         ]))
@@ -473,16 +497,27 @@ pub fn draw(
                     item
                 }
             });
+            // Override all span colors together so the path and suffix share one highlight.
+            let selection = if app.focus != Focus::History {
+                Style::default().bold()
+            } else if app
+                .displayed_palette()
+                .is_some_and(|palette| palette.is_light())
+            {
+                Style::default()
+                    .bg(Color::Rgb(210, 231, 252))
+                    .fg(Color::Rgb(20, 57, 94))
+                    .bold()
+            } else {
+                Style::default()
+                    .bg(Color::Rgb(46, 74, 104))
+                    .fg(Color::Rgb(240, 247, 255))
+                    .bold()
+            };
             let list = List::new(items)
-                .highlight_symbol("> ")
+                .highlight_symbol(ROW_SELECTOR)
                 .highlight_spacing(ratatui::widgets::HighlightSpacing::Always)
-                .highlight_style(
-                    Style::default().add_modifier(if app.focus == Focus::History {
-                        Modifier::REVERSED
-                    } else {
-                        Modifier::BOLD
-                    }),
-                );
+                .highlight_style(selection);
             frame.render_stateful_widget(list, inner, list_state);
         }
     }
@@ -494,6 +529,25 @@ pub fn draw(
             layout.shell_title(app),
             tooltip.is_some(),
         );
+    }
+    // Keep the original pane padding and PTY coordinates on both sides.
+    if let Some(divider) = layout.divider() {
+        let color = if app.divider_active() {
+            ACCENT
+        } else {
+            Color::DarkGray
+        };
+        let buffer = frame.buffer_mut();
+        let x = divider.x;
+        // Reuse the shell corners' style so the horizontal borders stay continuous.
+        for (y, joint) in [(divider.y, "┬"), (divider.bottom() - 1, "┴")] {
+            buffer[(x, y)].set_symbol(joint).set_fg(color);
+            buffer[(x + 1, y)].set_symbol("─");
+        }
+        for y in divider.y + 1..divider.bottom() - 1 {
+            buffer[(x, y)].set_fg(color);
+            buffer[(x + 1, y)].reset();
+        }
     }
     if let Some((button, label)) = layout.sidebar_toggle() {
         frame.render_widget(Paragraph::new(label).fg(ACCENT).bg(BUTTON).bold(), button);

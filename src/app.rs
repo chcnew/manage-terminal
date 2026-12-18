@@ -176,7 +176,16 @@ impl ShellSelection {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Divider {
+    Idle,
+    Hover,
+    Dragging { offset: u16 },
+}
+
 pub struct App {
+    sidebar_width: Option<u16>,
+    divider: Divider,
     pub palette: Option<crate::themes::Palette>,
     store: History,
     last_directory_click: Option<(PathBuf, u16, Instant)>,
@@ -207,6 +216,8 @@ impl App {
             last_pi_wheel: None,
             shell_selection: None,
             sidebar_hidden: false,
+            sidebar_width: None,
+            divider: Divider::Idle,
             selected: history.first().cloned().map(Row::Directory),
             history,
             sessions: BTreeMap::new(),
@@ -269,7 +280,62 @@ impl App {
     }
 
     pub fn layout(&self, area: Rect) -> ui::Layout {
-        ui::Layout::new(area, self.focus, self.sidebar_hidden)
+        ui::Layout::new(area, self.focus, self.sidebar_hidden, self.sidebar_width)
+    }
+
+    pub fn displayed_palette(&self) -> Option<crate::themes::Palette> {
+        match &self.modal {
+            Some(Modal::Themes(themes)) => themes.palette(),
+            _ => self.palette,
+        }
+    }
+
+    pub fn divider_active(&self) -> bool {
+        self.divider != Divider::Idle
+    }
+
+    fn divider_mouse(&mut self, mouse: MouseEvent, area: Rect) -> bool {
+        let Some(strip) = self.layout(area).divider() else {
+            self.divider = Divider::Idle;
+            return false;
+        };
+        let inside = strip.contains(Position::new(mouse.column, mouse.row));
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if inside && mouse.modifiers.is_empty() => {
+                self.divider = Divider::Dragging {
+                    offset: mouse.column - strip.x,
+                };
+                self.shell_selection = None;
+                self.last_directory_click = None;
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+                if let Divider::Dragging { offset } = self.divider =>
+            {
+                let width = mouse
+                    .column
+                    .saturating_add(1)
+                    .saturating_sub(area.x + offset);
+                self.sidebar_width = Some(ui::Layout::sidebar_width(area.width, width));
+                if mouse.kind == MouseEventKind::Up(MouseButton::Left) {
+                    self.divider = Divider::Idle;
+                }
+                true
+            }
+            MouseEventKind::Moved => {
+                self.divider = if inside {
+                    Divider::Hover
+                } else {
+                    Divider::Idle
+                };
+                inside
+            }
+            MouseEventKind::Down(_) => {
+                self.divider = Divider::Idle;
+                false
+            }
+            _ => false,
+        }
     }
 
     fn toggle_sidebar(&mut self, area: Rect) {
@@ -330,11 +396,7 @@ impl App {
                 let frame = terminal.draw(|frame| {
                     self.resize(frame.area());
                     ui::draw(frame, &self, &mut list, visible_tooltip);
-                    let palette = match &self.modal {
-                        Some(Modal::Themes(themes)) => themes.palette(),
-                        _ => self.palette,
-                    };
-                    if let Some(palette) = palette {
+                    if let Some(palette) = self.displayed_palette() {
                         palette.apply(frame.buffer_mut());
                     }
                 })?;
@@ -346,6 +408,21 @@ impl App {
                 continue;
             }
             let input = event::read()?;
+            if let Event::Mouse(mouse) = input {
+                if !mouse_capture.paused && self.modal.is_none() {
+                    let previous = self.divider;
+                    let handled = self.divider_mouse(mouse, area);
+                    redraw |= previous != self.divider;
+                    if handled {
+                        tooltip = None;
+                        shell_button = None;
+                        redraw |= mouse.kind != MouseEventKind::Moved;
+                        continue;
+                    }
+                }
+            } else if !matches!(input, Event::Key(key) if key.kind == KeyEventKind::Release) {
+                self.divider = Divider::Idle;
+            }
             match input {
                 Event::Key(key)
                     if key.code == KeyCode::F(7)
@@ -959,7 +1036,7 @@ impl App {
             history::directory(path)?
         };
         let remember = explicit || self.history.contains(&path);
-        let pane = ui::Layout::new(area, Focus::Shell, self.sidebar_hidden)
+        let pane = ui::Layout::new(area, Focus::Shell, self.sidebar_hidden, self.sidebar_width)
             .shell
             .unwrap_or_default();
         let body = ui::pane_body(pane);

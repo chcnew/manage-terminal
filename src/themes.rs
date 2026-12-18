@@ -46,12 +46,16 @@ impl Palette {
         self.0[index + 2]
     }
 
-    pub fn apply(&self, buffer: &mut Buffer) {
+    pub fn is_light(&self) -> bool {
         let brightness = |color| match color {
             Color::Rgb(r, g, b) => 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b),
             _ => unreachable!("palette entries are RGB"),
         };
-        let light = brightness(self.0[1]) > brightness(self.0[0]);
+        brightness(self.0[1]) > brightness(self.0[0])
+    }
+
+    pub fn apply(&self, buffer: &mut Buffer) {
+        let light = self.is_light();
         for cell in &mut buffer.content {
             // Shell ANSI black is Indexed(0), distinct from the UI button background.
             if light && cell.bg == crate::ui::BUTTON {
