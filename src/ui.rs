@@ -178,13 +178,14 @@ fn shell_title(app: &App) -> String {
 }
 
 // Keep blank lines out of keyboard navigation and mouse targets.
-fn history_lines(rows: &[Row], height: u16) -> Vec<Option<&Row>> {
+fn history_lines<'a>(app: &App, rows: &'a [Row], height: u16) -> Vec<Option<&'a Row>> {
     let mut lines = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         if height >= 4
             && index > 0
             && matches!(rows[index - 1], Row::Terminal(..))
             && matches!(row, Row::Directory(_))
+            && app.parent(row.path()).is_none()
         {
             lines.push(None);
         }
@@ -198,7 +199,7 @@ pub fn history_hit(app: &App, pane: Rect, state: &ListState, position: Position)
     if !body.contains(position) {
         return None;
     }
-    history_lines(&app.visible_rows(), body.height)
+    history_lines(app, &app.visible_rows(), body.height)
         .get(state.offset() + usize::from(position.y - body.y))
         .copied()
         .flatten()
@@ -234,12 +235,13 @@ impl PathTooltip {
             return None;
         };
         let text = display_text(&path.to_string_lossy());
-        if text.width()
-            <= history_path_width(
-                body,
-                &history_suffix(app, &path),
-                number_width(&app.visible_rows()),
-            )
+        if directory_indent(app, &path) == 0
+            && text.width()
+                <= history_path_width(
+                    body,
+                    &history_suffix(app, &path),
+                    number_width(&app.visible_rows()) + 1,
+                )
             || area.height < 6
         {
             return None;
@@ -328,6 +330,14 @@ fn wrap_path(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+pub fn directory_indent(app: &App, path: &Path) -> u16 {
+    if app.parent(path).is_some() && !matches!(app.modal, Some(Modal::Search(_))) {
+        3
+    } else {
+        0
+    }
+}
+
 fn history_suffix(app: &App, path: &Path) -> String {
     let live = app.sessions.get(path);
     let count = live.map_or(0, Vec::len);
@@ -356,9 +366,9 @@ fn number_width(rows: &[Row]) -> usize {
         .len()
 }
 
-fn history_path_width(body: Rect, suffix: &str, digits: usize) -> usize {
+fn history_path_width(body: Rect, suffix: &str, prefix_width: usize) -> usize {
     // The selection marker and the expand/collapse control each occupy two cells.
-    usize::from(body.width).saturating_sub(5 + digits + FOLDER_ICON.width() + suffix.width())
+    usize::from(body.width).saturating_sub(4 + prefix_width + FOLDER_ICON.width() + suffix.width())
 }
 
 pub fn draw(
@@ -406,7 +416,7 @@ pub fn draw(
             rows.iter()
                 .position(|row| Some(row) == app.selected.as_ref())
         };
-        let lines = history_lines(&rows, inner.height);
+        let lines = history_lines(app, &rows, inner.height);
         let selected_line =
             selected.and_then(|index| lines.iter().position(|line| *line == Some(&rows[index])));
         list_state.select(selected_line);
@@ -426,48 +436,62 @@ pub fn draw(
                 };
                 let active = app.current.as_ref().is_some_and(|(path, slot)| match row {
                     Row::Directory(dir) => {
-                        path == dir && (search.is_some() || !app.expanded.contains(dir))
+                        if search.is_some() {
+                            path == dir
+                        } else {
+                            !app.expanded.contains(dir)
+                                && (path == dir || app.parent(path) == Some(dir))
+                        }
                     }
                     Row::Terminal(dir, index) => path == dir && slot == index,
                 });
                 let item = match row {
                     Row::Directory(path) => {
-                        let (disclosure, icon) = match app.sessions.get(path) {
-                            Some(sessions) if search.is_none() && !sessions.is_empty() => {
-                                if app.expanded.contains(path) {
-                                    ("- ", OPEN_FOLDER_ICON)
-                                } else {
-                                    ("+ ", FOLDER_ICON)
-                                }
-                            }
-                            _ => ("  ", FOLDER_ICON),
+                        let (disclosure, icon) = if search.is_some() || !app.expandable(path) {
+                            ("  ", FOLDER_ICON)
+                        } else if app.expanded.contains(path) {
+                            ("- ", OPEN_FOLDER_ICON)
+                        } else {
+                            ("+ ", FOLDER_ICON)
                         };
                         let active = app
                             .current
                             .as_ref()
                             .is_some_and(|(current, _)| current == path);
                         let suffix = history_suffix(app, path);
-                        number += 1;
-                        let width = history_path_width(inner, &suffix, digits);
+                        let indent = directory_indent(app, path);
+                        let (label, ordinal) = if indent > 0 {
+                            (
+                                path.strip_prefix(app.parent(path).unwrap()).unwrap_or(path),
+                                String::new(),
+                            )
+                        } else {
+                            number += 1;
+                            (path.as_path(), format!("{number:>digits$} "))
+                        };
+                        let width = history_path_width(
+                            inner,
+                            &suffix,
+                            ordinal.width() + usize::from(indent),
+                        );
                         let style = if active {
                             Style::default().fg(ACCENT).bold()
                         } else {
                             Style::default()
                         };
                         ListItem::new(Line::from(vec![
+                            Span::raw(" ".repeat(indent.into())),
                             Span::styled(disclosure, Style::default().fg(ACCENT)),
-                            Span::styled(
-                                format!("{number:>digits$} "),
-                                Style::default().fg(SECONDARY),
-                            ),
+                            Span::styled(ordinal, Style::default().fg(SECONDARY)),
                             Span::raw(icon),
-                            Span::styled(fit(&path.to_string_lossy(), width), style),
+                            Span::styled(fit_path(&label.to_string_lossy(), width), style),
                             Span::styled(suffix, Style::default().fg(SECONDARY)),
                         ]))
                     }
                     Row::Terminal(path, index) => {
                         let session = &app.sessions[path][*index];
                         let marker = if active { "* " } else { "  " };
+                        let indent = directory_indent(app, path);
                         let suffix = if session.closing() {
                             " 关闭中"
                         } else if !session.ready {
@@ -477,12 +501,14 @@ pub fn draw(
                         };
                         let width = usize::from(inner.width).saturating_sub(
                             ROW_SELECTOR.width()
+                                + usize::from(indent)
                                 + TERMINAL_INDENT.width()
                                 + marker.width()
                                 + TERMINAL_ICON.width()
                                 + suffix.width(),
                         );
                         ListItem::new(Line::from(vec![
+                            Span::raw(" ".repeat(indent.into())),
                             Span::raw(TERMINAL_INDENT),
                             Span::styled(marker, Style::default().fg(ACCENT)),
                             Span::raw(TERMINAL_ICON),
@@ -582,9 +608,12 @@ pub fn draw(
     let shortcuts = match app.focus {
         Focus::History if search.is_some() && hints.width < 34 => "↑↓ Enter Esc",
         Focus::History if search.is_some() => "↑↓ 选择  Enter 打开  Esc 取消",
-        Focus::History if hints.width < 39 => "点击/↑↓ / 搜索 Enter a Del F6",
-        Focus::History if hints.width < 67 => "/ 搜索  Enter 打开  Del 删除  F6 切换",
-        Focus::History => "/ 搜索  Enter 打开  Shift+↑↓ 排序  n 新终端  Del 删除  F6 切换",
+        Focus::History if hints.width < 39 => "点击/↑↓ s 子目录 / 搜索 Enter a Del F6",
+        Focus::History if hints.width < 49 => "/ 搜索  Enter 打开  s 子目录  Del 删除",
+        Focus::History if hints.width < 75 => "/ 搜索  Enter 打开  s 子目录  Del 删除  F6 切换",
+        Focus::History => {
+            "/ 搜索  Enter 打开  Shift+↑↓ 排序  n 新终端  s 子目录  Del 删除  F6 切换"
+        }
         Focus::Shell if hints.width < 30 => "Ctrl+F8 菜单  F6 目录",
         Focus::Shell if hints.width < 39 => "Ctrl+F8 菜单  拖选 Ctrl+C 复制",
         Focus::Shell if hints.width < 61 => "Ctrl+F8 菜单  拖选 Ctrl+C 复制  F6 目录",
@@ -750,6 +779,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, running: usize) {
             centered(area, 46, themes.names.len().min(14) as u16 + 4),
             "主题设置",
         ),
+        Modal::Subdirs(_) => (centered(area, 68, 16), "在子目录新建终端"),
         Modal::Path(_) => (centered(area, 72, 7), "添加目录"),
         Modal::Rename(_) => (centered(area, 50, 7), "命名终端"),
         Modal::Search(_) => return,
@@ -786,6 +816,54 @@ fn draw_modal(frame: &mut Frame, modal: &Modal, running: usize) {
                 );
             }
             frame.render_stateful_widget(list, rows, &mut state);
+        }
+        Modal::Subdirs(picker) => {
+            let width = usize::from(body.width);
+            frame.render_widget(
+                Paragraph::new(fit_path(&picker.folder.to_string_lossy(), width)).fg(ACCENT),
+                dialog_row(body, 0),
+            );
+            if body.height < 2 {
+                return;
+            }
+            let (text, col) = picker.field.visible(body.width);
+            let input = if text.is_empty() {
+                "输入名称筛选子目录"
+            } else {
+                text
+            };
+            frame.render_widget(Paragraph::new(input), dialog_row(body, 1));
+            frame.set_cursor_position(Position::new(body.x + col, body.y + 1));
+            if body.height < 4 {
+                return;
+            }
+            let rows = Rect::new(body.x, body.y + 2, body.width, body.height - 3);
+            let mut items = picker
+                .matches()
+                .map(|path| {
+                    ListItem::new(format!(
+                        "  {}",
+                        fit(
+                            &path.file_name().unwrap().to_string_lossy(),
+                            width.saturating_sub(2)
+                        )
+                    ))
+                })
+                .peekable();
+            if items.peek().is_none() {
+                frame.render_widget(Paragraph::new("没有匹配的子目录"), rows);
+            } else {
+                let list = List::new(items)
+                    .highlight_style(Style::default().bg(ACTIVE_ROW).fg(Color::White).bold());
+                let mut state = ListState::default().with_selected(Some(picker.selected));
+                frame.render_stateful_widget(list, rows, &mut state);
+            }
+            let hint = if picker.field.error.is_empty() {
+                Paragraph::new("↑↓ 选择  → 进入  ← 返回  Enter 新建终端  Esc 取消")
+            } else {
+                Paragraph::new(picker.field.error.as_str()).fg(ERROR)
+            };
+            frame.render_widget(hint, dialog_row(body, body.height - 1));
         }
         Modal::Path(field) | Modal::Rename(field) => {
             let (text, col) = field.visible(body.width);
@@ -926,6 +1004,28 @@ fn display_text(text: &str) -> String {
         .collect()
 }
 
+fn fit_path(text: &str, width: usize) -> String {
+    if text.width() <= width || text.as_bytes().get(1) != Some(&b':') {
+        return fit(text, width);
+    }
+    let mut separators = text.match_indices(['\\', '/']);
+    let Some((2, _)) = separators.next() else {
+        return fit(text, width);
+    };
+    let end = separators.next().map_or(3, |(i, _)| i + 1);
+    for prefix in [&text[..end], &text[..3]] {
+        if prefix.width() + 2 <= width {
+            let tail = fit(&text[prefix.len()..], width - prefix.width());
+            // Drop a partial intermediate folder, but keep a long file name's ending.
+            if let Some(index) = tail.find(['\\', '/']) {
+                return format!("{}…{}", display_text(prefix), &tail[index..]);
+            }
+            return format!("{}{tail}", display_text(prefix));
+        }
+    }
+    fit(text, width)
+}
+
 fn fit(text: &str, width: usize) -> String {
     let text = display_text(text);
     if text.width() <= width {
@@ -945,4 +1045,21 @@ fn fit(text: &str, width: usize) -> String {
         start = index;
     }
     format!("…{}", &text[start..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_keeps_drive_first_folder_and_tail() {
+        let path = r"C:\Users\ccplayer\AppData\Local\Temp\file.png";
+        assert_eq!(fit_path(path, 80), path);
+        assert_eq!(fit_path(path, 25), r"C:\Users\…\Temp\file.png");
+        assert_eq!(fit_path(path, 16), r"C:\Users\…le.png");
+        assert_eq!(fit_path(r"D:\代码\项目\服务\api", 14), r"D:\代码\…\api");
+        for width in 0..40 {
+            assert!(fit_path(path, width).width() <= width);
+        }
+    }
 }

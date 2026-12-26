@@ -431,6 +431,39 @@ fn manual_directory_order_survives_open_and_restart() {
 }
 
 #[test]
+fn opens_and_remembers_a_nested_terminal_under_its_project() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let child = project.join("packages").join("api");
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir(project.join("other")).unwrap();
+    let mut tui = Tui::start(root.path(), Some("project"));
+    tui.expect("project>");
+    tui.send("exit\r");
+    tui.expect("PowerShell 已退出");
+    tui.send("sPACK\x1b[C");
+    tui.expect("在子目录新建终端");
+    tui.expect("api");
+    tui.send("\r");
+    tui.expect("api>");
+    tui.send("exit\r");
+    tui.expect("PowerShell 已退出");
+    tui.expect(r"packages\api");
+    tui.send("q");
+    tui.exited();
+
+    let mut restarted = Tui::start(root.path(), None);
+    restarted.expect("> + 1 ");
+    restarted.send("\x1b[C\x1b[C");
+    restarted.expect(r"packages\api");
+    restarted.send("\x1b[3~");
+    restarted.expect("已删除目录历史");
+    assert!(child.is_dir());
+    restarted.send("q");
+    restarted.exited();
+}
+
+#[test]
 fn searches_history_by_path_and_opens_the_selected_match() {
     let root = tempfile::tempdir().unwrap();
     let store = root.path().join("manage-terminal");

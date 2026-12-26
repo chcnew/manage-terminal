@@ -37,6 +37,7 @@ pub enum Modal {
     Path(PathInput),
     Rename(PathInput),
     Search(DirectorySearch),
+    Subdirs(crate::subdirs::Picker),
     Quit(QuitAction),
     Session(SessionAction),
 }
@@ -193,6 +194,8 @@ pub struct App {
     pub shell_selection: Option<ShellSelection>,
     pub sidebar_hidden: bool,
     pub history: Vec<PathBuf>,
+    parents: BTreeMap<PathBuf, PathBuf>,
+    pending_children: BTreeMap<PathBuf, PathBuf>,
     pub sessions: BTreeMap<PathBuf, Vec<Session>>,
     pub expanded: BTreeSet<PathBuf>,
     pub selected: Option<Row>,
@@ -207,7 +210,7 @@ impl App {
         let store = History::local();
         let (history, status) = match store.read() {
             Ok(history) => (history, None),
-            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            Err(error) => (Default::default(), Some(format!("{error:#}"))),
         };
         Self {
             store,
@@ -218,8 +221,15 @@ impl App {
             sidebar_hidden: false,
             sidebar_width: None,
             divider: Divider::Idle,
-            selected: history.first().cloned().map(Row::Directory),
-            history,
+            selected: history
+                .paths
+                .iter()
+                .find(|p| !history.parents.contains_key(*p))
+                .cloned()
+                .map(Row::Directory),
+            history: history.paths,
+            parents: history.parents,
+            pending_children: BTreeMap::new(),
             sessions: BTreeMap::new(),
             expanded: BTreeSet::new(),
             current: None,
@@ -231,17 +241,47 @@ impl App {
 
     pub fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
+        let mut children = BTreeMap::<_, Vec<_>>::new();
         for path in self.directory_paths() {
-            rows.push(Row::Directory(path.clone()));
-            if self.expanded.contains(path)
-                && let Some(sessions) = self.sessions.get(path)
+            if let Some(root) = self.parent(path) {
+                children.entry(root).or_default().push(path);
+            }
+        }
+        for root in self.directory_paths().filter(|p| self.parent(p).is_none()) {
+            self.push_directory(&mut rows, root);
+            if self.expanded.contains(root)
+                && let Some(paths) = children.get(root)
             {
-                for index in 0..sessions.len() {
-                    rows.push(Row::Terminal(path.clone(), index));
+                for path in paths {
+                    self.push_directory(&mut rows, path);
                 }
             }
         }
         rows
+    }
+
+    fn push_directory(&self, rows: &mut Vec<Row>, path: &PathBuf) {
+        rows.push(Row::Directory(path.clone()));
+        if self.expanded.contains(path)
+            && let Some(sessions) = self.sessions.get(path)
+        {
+            rows.extend((0..sessions.len()).map(|i| Row::Terminal(path.clone(), i)));
+        }
+    }
+
+    pub fn parent(&self, path: &Path) -> Option<&PathBuf> {
+        self.pending_children
+            .get(path)
+            .or_else(|| self.parents.get(path))
+    }
+
+    pub fn expandable(&self, path: &Path) -> bool {
+        self.sessions.contains_key(path)
+            || self
+                .parents
+                .values()
+                .chain(self.pending_children.values())
+                .any(|p| p == path)
     }
 
     fn directory_paths(&self) -> impl Iterator<Item = &PathBuf> {
@@ -813,11 +853,8 @@ impl App {
             last_path == path && row == mouse.row && now.duration_since(at) <= DOUBLE_CLICK_INTERVAL
         });
         // Only the +/- cell toggles expansion; the rest of the row selects.
-        let toggle = position.x == ui::pane_body(pane).x + 2
-            && self
-                .sessions
-                .get(&path)
-                .is_some_and(|sessions| !sessions.is_empty());
+        let toggle = position.x == ui::pane_body(pane).x + 2 + ui::directory_indent(self, &path)
+            && self.expandable(&path);
         self.selected = Some(Row::Directory(path.clone()));
         self.focus = Focus::History;
         if toggle {
@@ -920,7 +957,11 @@ impl App {
                         session.remember
                     };
                     if remember {
-                        self.update_history(&path, Change::Remember);
+                        let change = self
+                            .pending_children
+                            .remove(&path)
+                            .map_or(Change::Remember, Change::Child);
+                        self.update_history(&path, change);
                     }
                 }
                 session::Event::Ended(result) => {
@@ -940,7 +981,10 @@ impl App {
                     };
                     if remaining == 0 {
                         self.sessions.remove(&path);
-                        self.expanded.remove(&path);
+                        self.pending_children.remove(&path);
+                        if !self.expandable(&path) {
+                            self.expanded.remove(&path);
+                        }
                     }
                     let fix_selected = match &mut self.selected {
                         Some(Row::Terminal(selected, slot)) if selected == &path => {
@@ -1008,7 +1052,10 @@ impl App {
     fn update_history(&mut self, path: &Path, change: Change) -> bool {
         match self.store.update(path, change) {
             Ok(history) => {
-                self.history = history;
+                self.history = history.paths;
+                self.parents = history.parents;
+                self.pending_children
+                    .retain(|_, root| self.history.contains(root));
                 true
             }
             Err(error) => {
@@ -1068,6 +1115,9 @@ impl App {
             }
             sessions.len() - 1
         };
+        if let Some(root) = self.parent(&path).cloned() {
+            self.expanded.insert(root);
+        }
         self.selected = Some(Row::Directory(path.clone()));
         self.current = Some((path, index));
         self.focus = Focus::Shell;
@@ -1274,6 +1324,27 @@ impl App {
                     self.modal = Some(Modal::Rename(field));
                 }
                 (Modal::Search(search), _) => self.search_key(search, key, area),
+                (Modal::Subdirs(mut picker), _) => {
+                    let result = picker.key(key).and_then(|path| {
+                        let Some(path) = path else { return Ok(false) };
+                        anyhow::ensure!(
+                            !self.parents.values().any(|p| p == &path),
+                            "该目录已包含子目录，不能移入其他项目"
+                        );
+                        self.open_session(&path, area, true, true)?;
+                        self.pending_children
+                            .insert(path.clone(), picker.root.clone());
+                        self.expanded.insert(picker.root.clone());
+                        self.expanded.insert(path);
+                        Ok(true)
+                    });
+                    match result {
+                        Ok(true) => return false,
+                        Ok(false) => {}
+                        Err(error) => picker.field.error = format!("{error:#}"),
+                    }
+                    self.modal = Some(Modal::Subdirs(picker));
+                }
                 (Modal::Session(action), KeyCode::Enter) if key.kind == KeyEventKind::Press => {
                     self.apply_session_action(action);
                 }
@@ -1363,23 +1434,17 @@ impl App {
             },
             KeyCode::Char(' ') if key.modifiers.is_empty() => {
                 if let Some(Row::Directory(path)) = self.selected.clone()
-                    && self
-                        .sessions
-                        .get(&path)
-                        .is_some_and(|sessions| !sessions.is_empty())
+                    && self.expandable(&path)
                 {
                     self.toggle_expanded(&path);
                 }
             }
             KeyCode::Right => {
                 if let Some(Row::Directory(path)) = self.selected.clone()
-                    && self
-                        .sessions
-                        .get(&path)
-                        .is_some_and(|sessions| !sessions.is_empty())
+                    && self.expandable(&path)
                 {
                     if self.expanded.contains(&path) {
-                        self.selected = Some(Row::Terminal(path, 0));
+                        self.selected = rows.get(index + 1).cloned();
                     } else {
                         self.expanded.insert(path);
                     }
@@ -1390,7 +1455,11 @@ impl App {
                     self.selected = Some(Row::Directory(path));
                 }
                 Some(Row::Directory(path)) => {
-                    self.expanded.remove(&path);
+                    if !self.expanded.remove(&path)
+                        && let Some(root) = self.parent(&path)
+                    {
+                        self.selected = Some(Row::Directory(root.clone()));
+                    }
                 }
                 None => {}
             },
@@ -1419,6 +1488,20 @@ impl App {
             {
                 self.status = None;
                 self.modal = Some(Modal::Search(DirectorySearch::default()));
+            }
+            KeyCode::Char('s') if key.modifiers.is_empty() => {
+                self.status = None;
+                if let Some(path) = self.selected.as_ref().map(Row::path) {
+                    let root = self.parent(path).unwrap_or(path);
+                    if !self.history.contains(root) {
+                        self.status = Some("请先添加项目目录".into());
+                    } else {
+                        match crate::subdirs::Picker::new(root, path) {
+                            Ok(picker) => self.modal = Some(Modal::Subdirs(picker)),
+                            Err(error) => self.status = Some(format!("{error:#}")),
+                        }
+                    }
+                }
             }
             KeyCode::Char('n') if key.modifiers.is_empty() => {
                 if let Some(row) = self.selected.clone() {
@@ -1492,6 +1575,9 @@ impl App {
         if let Some(Modal::Search(search)) = &mut self.modal {
             search.field.insert(&text);
             search.selected = None;
+        } else if let Some(Modal::Subdirs(picker)) = &mut self.modal {
+            picker.field.insert(&text);
+            picker.selected = 0;
         } else if let Some(Modal::Path(field) | Modal::Rename(field)) = &mut self.modal {
             field.insert(&text);
         } else if self.modal.is_none()

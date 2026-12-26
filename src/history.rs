@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -11,11 +12,29 @@ use tempfile::NamedTempFile;
 #[serde(untagged)]
 enum SavedHistory {
     Recent(Vec<PathBuf>),
-    Manual { order: Vec<PathBuf> },
+    Ordered {
+        order: Vec<PathBuf>,
+        #[serde(default)]
+        parents: BTreeMap<PathBuf, PathBuf>,
+        #[serde(default = "manual_default")]
+        manual: bool,
+    },
+}
+
+// Older objects with just `order` always used manual sorting.
+fn manual_default() -> bool {
+    true
+}
+
+#[derive(Default)]
+pub struct Directories {
+    pub paths: Vec<PathBuf>,
+    pub parents: BTreeMap<PathBuf, PathBuf>,
 }
 
 pub enum Change {
     Remember,
+    Child(PathBuf),
     Remove,
     MoveUp,
     MoveDown,
@@ -45,25 +64,43 @@ impl History {
         self.root.as_deref().context("未设置 LOCALAPPDATA")
     }
 
-    pub fn read(&self) -> Result<Vec<PathBuf>> {
+    pub fn read(&self) -> Result<Directories> {
         Ok(self.load()?.0)
     }
 
-    fn load(&self) -> Result<(Vec<PathBuf>, bool)> {
+    fn load(&self) -> Result<(Directories, bool)> {
         let file = self.root()?.join("history.json");
         match fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map(|saved| match saved {
-                    SavedHistory::Recent(paths) => (paths, false),
-                    SavedHistory::Manual { order } => (order, true),
+                    SavedHistory::Recent(paths) => (
+                        Directories {
+                            paths,
+                            ..Default::default()
+                        },
+                        false,
+                    ),
+                    SavedHistory::Ordered {
+                        order,
+                        parents,
+                        manual,
+                    } => (
+                        Directories {
+                            paths: order,
+                            parents,
+                        },
+                        manual,
+                    ),
                 })
                 .with_context(|| format!("历史格式无效 {}", file.display())),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok((Vec::new(), false)),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                Ok((Directories::default(), false))
+            }
             Err(error) => Err(error).with_context(|| format!("无法读取历史 {}", file.display())),
         }
     }
 
-    pub fn update(&self, path: &Path, change: Change) -> Result<Vec<PathBuf>> {
+    pub fn update(&self, path: &Path, change: Change) -> Result<Directories> {
         let root = self.root()?;
         fs::create_dir_all(root)?;
         let lock = fs::File::options()
@@ -74,40 +111,71 @@ impl History {
             .open(root.join("history.lock"))?;
         lock.lock()?;
 
-        let (mut paths, mut manual) = self.load()?;
-        match change {
-            Change::Remember if manual => {
-                if paths.iter().any(|entry| entry == path) {
-                    return Ok(paths);
-                }
+        let (mut dirs, mut manual) = self.load()?;
+        let Directories { paths, parents } = &mut dirs;
+        if let Change::Child(root) = &change {
+            ensure!(
+                paths.contains(root) && !parents.contains_key(root),
+                "项目目录已移除"
+            );
+            ensure!(
+                path != root && path.starts_with(root),
+                "请选择项目内的子目录"
+            );
+            ensure!(
+                !parents.values().any(|parent| parent == path),
+                "该目录已包含子目录，不能移入其他项目"
+            );
+            parents.insert(path.to_owned(), root.clone());
+            if !paths.iter().any(|entry| entry == path) {
                 paths.push(path.to_owned());
             }
-            Change::Remember => {
-                paths.retain(|entry| entry != path);
-                paths.insert(0, path.to_owned());
+        }
+        match change {
+            Change::Remember | Change::Child(_) => {
+                let root = parents.get(path).map_or(path, PathBuf::as_path);
+                if !manual {
+                    paths.retain(|entry| entry != root);
+                    paths.insert(0, root.to_owned());
+                } else if !paths.iter().any(|entry| entry == root) {
+                    paths.push(root.to_owned());
+                } else if matches!(change, Change::Remember) {
+                    return Ok(dirs);
+                }
             }
-            Change::Remove => paths.retain(|entry| entry != path),
+            Change::Remove => {
+                paths.retain(|entry| entry != path);
+                parents.retain(|child, root| child != path && root != path);
+            }
             Change::MoveUp | Change::MoveDown => {
-                let index = paths
+                let siblings: Vec<_> = paths
                     .iter()
-                    .position(|entry| entry == path)
+                    .enumerate()
+                    .filter(|(_, entry)| parents.get(*entry) == parents.get(path))
+                    .map(|(i, _)| i)
+                    .collect();
+                let index = siblings
+                    .iter()
+                    .position(|&i| paths[i] == path)
                     .context("只能移动已保存的目录")?;
                 let target = if matches!(change, Change::MoveUp) {
                     index.saturating_sub(1)
                 } else {
-                    (index + 1).min(paths.len() - 1)
+                    (index + 1).min(siblings.len() - 1)
                 };
                 if index == target {
-                    return Ok(paths);
+                    return Ok(dirs);
                 }
-                paths.swap(index, target);
+                paths.swap(siblings[index], siblings[target]);
                 manual = true;
             }
         }
         let mut temp = NamedTempFile::new_in(root)?;
-        let saved = if manual {
-            SavedHistory::Manual {
+        let saved = if manual || !parents.is_empty() {
+            SavedHistory::Ordered {
                 order: paths.clone(),
+                parents: parents.clone(),
+                manual,
             }
         } else {
             SavedHistory::Recent(paths.clone())
@@ -116,6 +184,6 @@ impl History {
         temp.write_all(b"\n")?;
         temp.as_file().sync_all()?;
         temp.persist(root.join("history.json"))?;
-        Ok(paths)
+        Ok(dirs)
     }
 }
