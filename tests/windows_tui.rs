@@ -28,6 +28,7 @@ impl Tui {
             CommandBuilder::new(env!(concat!("CARGO_BIN_EXE_", env!("CARGO_PKG_NAME"))));
         command.cwd(root);
         command.env("LOCALAPPDATA", root);
+        command.env("WT_SESSION", "test-host-session");
         command.env_remove("NO_COLOR");
         // Exercise the built-in PowerShell consistently across test machines.
         command.env_remove("PATH");
@@ -139,6 +140,15 @@ impl Drop for Tui {
             let _ = self.child.wait();
         }
     }
+}
+
+#[test]
+fn nested_shell_does_not_advertise_windows_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = Tui::start(root.path(), Some("."));
+    tui.expect("PS ");
+    tui.send("'wt-present=' + (Test-Path Env:WT_SESSION)\r");
+    tui.expect("wt-present=False");
 }
 
 #[test]

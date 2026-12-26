@@ -56,6 +56,8 @@ impl Shell {
     fn command(&self, directory: &Path) -> CommandBuilder {
         let mut command = CommandBuilder::new(&self.exe);
         command.env_remove("MT_DESKTOP");
+        // mt does not relay OSC 52; WSL Pi would otherwise assume Windows Terminal handles copies.
+        command.env_remove("WT_SESSION");
         command.args(["-NoLogo", "-NoProfile"]);
         command.cwd(directory);
         command
