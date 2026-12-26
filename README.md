@@ -119,6 +119,12 @@ cargo clippy --locked --all-targets
 
 桌面版可安装在 `%LOCALAPPDATA%\Programs\manage-terminal`。更新时将 `mt.exe` 和 `mt-desktop.exe` 一起复制到该目录，桌面快捷方式指向其中的 `mt-desktop.exe`。
 
+## 许可协议 / License
+
+本项目采用基于 MIT 的[自定义许可协议](LICENSE)，含 **No Claude** 附加限制，并非标准 MIT 协议。Anthropic 及其关联公司不得使用本软件进行模型训练、微调、评测或产品与服务开发。其他用户仍可配合 Claude 或 Claude Code 使用本项目。分发副本或软件的实质性部分时须保留版权声明和完整协议。
+
+This project uses a [custom MIT-based license](LICENSE), not the standard MIT License. The **No Claude** clause prohibits Anthropic and its affiliates from using the software for model training, fine-tuning, evaluation, or product or service development. Other users may still use Claude or Claude Code with this project. Copies or substantial portions must include the copyright notice and the full license.
+
 ## 发布
 
 修改 `Cargo.toml` 中的版本，运行 `cargo check` 更新 `Cargo.lock`，将改动提交并推送至 `master`。在 [Actions → Release Windows](https://github.com/chcnew/manage-terminal/actions/workflows/release.yml) 点击 **Run workflow**，选择 `master` 运行。也可推送与版本匹配的 `vX.Y.Z` 标签触发。流程测试并构建 Windows x64 版本，发布单文件、桌面 ZIP 和 SHA-256 校验文件。

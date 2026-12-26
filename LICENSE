@@ -1,0 +1,30 @@
+Manage Terminal License (MIT-based, with No Claude restriction)
+
+Copyright (c) 2026 Manage Terminal contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this entire license, including the No Claude
+restriction below, shall be included in all copies or substantial portions
+of the Software.
+
+No Claude restriction: Anthropic, PBC and its affiliates may not use the
+Software, in whole or in part, including modified versions, to train,
+fine-tune, or evaluate any machine learning model, or to develop any product
+or service. An affiliate is an entity that directly or indirectly controls,
+is controlled by, or is under common control with Anthropic, PBC. This
+restriction does not prohibit other users from using Claude or Claude Code
+with the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
