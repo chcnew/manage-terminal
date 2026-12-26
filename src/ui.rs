@@ -208,11 +208,29 @@ pub fn history_hit(app: &App, pane: Rect, state: &ListState, position: Position)
 }
 
 fn history_rows_area(mut body: Rect, searching: bool) -> Rect {
-    if searching && body.height > 0 {
-        body.y += 1;
-        body.height -= 1;
-    }
+    let header = if searching {
+        body.height.min(1)
+    } else if body.height >= 12 && body.width >= 20 {
+        4 // One row above the wordmark, two below it.
+    } else {
+        0
+    };
+    body.y += header;
+    body.height -= header;
     body
+}
+
+fn draw_sidebar_logo(frame: &mut Frame, body: Rect) {
+    let accent = Style::default().fg(ACCENT);
+    let logo = Line::from(vec![
+        Span::styled("[", accent),
+        Span::styled(">_", accent.bold()),
+        Span::styled("]", accent),
+        Span::raw("  by "),
+        Span::styled("ccplayer", accent.bold()),
+    ])
+    .centered();
+    frame.render_widget(logo, dialog_row(body, 1));
 }
 
 pub struct PathTooltip {
@@ -405,6 +423,9 @@ pub fn draw(
         let body = panel.inner(history);
         frame.render_widget(panel, history);
         let inner = history_rows_area(body, search.is_some());
+        if search.is_none() && inner.y > body.y {
+            draw_sidebar_logo(frame, body);
+        }
         let rows = app.visible_rows();
         let selected = if let Some(search) = search {
             if !body.is_empty() {

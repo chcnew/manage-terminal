@@ -165,7 +165,7 @@ fn switches_live_shells_and_removes_only_saved_history() {
     tui.send("if ((Get-Location).Path.EndsWith('目录 乙')) { 'second-' + 'cwd' }\r");
     tui.expect("second-cwd");
 
-    tui.click(5, 3); // Select the second directory while PowerShell has focus.
+    tui.click(5, 7); // Select the second directory while PowerShell has focus.
     tui.expect("Del 删除");
     tui.send("\r");
     tui.expect("background-done");
@@ -285,17 +285,18 @@ fn clicks_the_visible_row_in_a_scrolled_history() {
 
     let mut tui = Tui::start(root.path(), None);
     tui.expect("目录 00");
-    tui.send("\x1b[F"); // End scrolls to the last 26 display lines.
+    tui.send("\x1b[F"); // End scrolls to the last 22 display lines.
     tui.expect("目录 34");
-    tui.send("\x1b[<2;5;3M\x1b[<2;5;3m");
+    tui.expect("by ccplayer");
+    tui.send("\x1b[<2;5;7M\x1b[<2;5;7m");
     tui.expect("无法访问目录");
-    tui.expect(&paths[10].to_string_lossy());
-    tui.click(5, 3);
+    tui.expect(&paths[14].to_string_lossy());
+    tui.click(5, 7);
 
     tui.send("\x1b[3~");
     tui.expect("已删除目录历史");
 
-    paths.remove(10);
+    paths.remove(14);
     let saved: Vec<std::path::PathBuf> =
         serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
     assert_eq!(saved, paths);
@@ -380,10 +381,15 @@ fn selected_directory_uses_one_color_across_path_and_status() {
         tui.expect("Del 删除");
         let view = tui.screen.lock().unwrap();
         let screen = view.screen();
-        let selected = screen.cell(1, 1).unwrap();
-        assert_ne!(selected.bgcolor(), screen.cell(2, 1).unwrap().bgcolor());
+        assert_eq!(
+            screen.contents_between(2, 1, 2, 35).trim(),
+            "[>_]  by ccplayer"
+        );
+        assert!(screen.contents_between(4, 1, 4, 35).trim().is_empty());
+        let selected = screen.cell(5, 1).unwrap();
+        assert_ne!(selected.bgcolor(), screen.cell(6, 1).unwrap().bgcolor());
         for col in 1..35 {
-            let cell = screen.cell(1, col).unwrap();
+            let cell = screen.cell(5, col).unwrap();
             if !cell.is_wide_continuation() {
                 assert!(!cell.inverse(), "{theme} column {col}");
                 assert_eq!(cell.bgcolor(), selected.bgcolor(), "{theme} column {col}");
@@ -409,11 +415,11 @@ fn manual_directory_order_survives_open_and_restart() {
     let mut tui = Tui::start(root.path(), None);
     tui.expect(">   ↕");
     tui.send("\x1b[1;2B"); // Move Alpha after Beta with the keyboard.
-    tui.send("\x1b[<0;6;3M\x1b[<32;6;2M\x1b[<0;6;2m");
+    tui.send("\x1b[<0;6;7M\x1b[<32;6;6M\x1b[<0;6;6m");
     tui.expect("已保存目录顺序");
-    tui.send("\x1b[<0;6;2M\x1b[<32;6;3M");
+    tui.send("\x1b[<0;6;6M\x1b[<32;6;7M");
     tui.expect("拖到同级目录");
-    tui.send("\x1b[<0;6;3m");
+    tui.send("\x1b[<0;6;7m");
     tui.expect("已保存目录顺序");
     tui.send("\r");
     tui.expect("Alpha>");
@@ -754,7 +760,7 @@ fn hovering_reveals_a_long_path_and_scrolls_it_in_a_narrow_window() {
     .unwrap();
     let mut tui = Tui::start(root.path(), None);
     tui.expect("END-SENTINEL");
-    tui.send("\x1b[<35;5;3M"); // Hover the unselected second row.
+    tui.send("\x1b[<35;5;7M"); // Hover the unselected second row.
     tui.expect("完整路径");
     tui.expect("D:\\完整开头");
 
@@ -790,16 +796,16 @@ fn double_click_opens_history_and_the_sidebar_toggle_keeps_live_sessions() {
     let mut tui = Tui::start(root.path(), Some("目录 甲"));
     tui.expect("目录 甲>");
     tui.send("$memo = 'kept-' + 'session'\r");
-    tui.click(5, 3);
+    tui.click(5, 7);
     tui.expect("Del 删除");
     tui.expect("目录 甲>"); // A single click leaves the current PowerShell visible.
-    tui.click(5, 2);
-    tui.click(5, 3);
-    tui.click(5, 3);
+    tui.click(5, 6);
+    tui.click(5, 7);
+    tui.click(5, 7);
     tui.expect("目录 乙>");
 
-    tui.click(5, 3);
-    tui.click(5, 3);
+    tui.click(5, 7);
+    tui.click(5, 7);
     tui.expect("目录 甲>");
     tui.send("\x1b[17;5~"); // Ctrl+F6
     tui.expect("Ctrl+F6 显示目录");
@@ -851,8 +857,8 @@ fn expanded_tree_switches_and_renames_terminals_in_one_directory() {
     {
         let view = tui.screen.lock().unwrap();
         let screen = view.screen();
-        assert_eq!(screen.cell(3, 9).unwrap().contents(), "*");
-        for row in [2, 3] {
+        assert_eq!(screen.cell(7, 9).unwrap().contents(), "*");
+        for row in [6, 7] {
             assert_eq!(screen.cell(row, 11).unwrap().contents(), "💻");
             assert_eq!(screen.cell(row, 14).unwrap().contents(), "终");
         }
@@ -866,18 +872,18 @@ fn expanded_tree_switches_and_renames_terminals_in_one_directory() {
             .unwrap()
             .bgcolor()
     };
-    let highlight = row_background(3);
-    assert_ne!(highlight, row_background(2));
+    let highlight = row_background(7);
+    assert_ne!(highlight, row_background(6));
 
     // Clicking the first terminal's row switches back to it.
-    tui.click(10, 3);
+    tui.click(10, 7);
     tui.expect("Windows PowerShell 1/2");
     assert_eq!(
         tui.screen
             .lock()
             .unwrap()
             .screen()
-            .cell(2, 7)
+            .cell(6, 7)
             .unwrap()
             .bgcolor(),
         highlight
@@ -895,18 +901,18 @@ fn expanded_tree_switches_and_renames_terminals_in_one_directory() {
     tui.expect("build 1/2");
 
     // The +/- control is distinct from the > selection marker.
-    tui.click(4, 2);
+    tui.click(4, 6);
     tui.expect("> + ");
     tui.expect("📁");
-    tui.click(4, 2);
+    tui.click(4, 6);
     tui.expect("> - ");
-    tui.click(4, 2);
+    tui.click(4, 6);
     tui.expect("> + ");
     tui.send(" ");
     tui.expect("> - ");
 
     // The second terminal row activates the second session.
-    tui.click(10, 4);
+    tui.click(10, 8);
     tui.expect("Windows PowerShell 2/2");
     tui.send("$memo + '-again'\r");
     tui.expect("second-terminal-again");
