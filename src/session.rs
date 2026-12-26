@@ -201,9 +201,13 @@ impl Session {
         read(self.shared.parser.lock().unwrap().screen())
     }
 
-    pub fn mouse_screen<T>(&self, read: impl FnOnce(&vt100::Screen, bool) -> T) -> T {
+    pub fn input_screen<T>(&self, read: impl FnOnce(&vt100::Screen, bool) -> T) -> T {
         let parser = self.shared.parser.lock().unwrap();
-        read(parser.screen(), parser.callbacks().pi_title)
+        let screen = parser.screen();
+        read(
+            screen,
+            parser.callbacks().pi_title && screen.alternate_screen(),
+        )
     }
 
     pub fn scroll(&self, up: bool, step: Scroll) -> Result<()> {

@@ -5,7 +5,18 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mode};
 
-pub fn shell_key(key: KeyEvent, application_cursor: bool) -> Vec<u8> {
+pub fn shell_key(key: KeyEvent, application_cursor: bool, pi: bool) -> Vec<u8> {
+    // Legacy control bytes lose Shift. Only use CSI u for known fullscreen Pi shortcuts.
+    if pi && key.modifiers == Mod::SHIFT && key.code == KeyCode::Enter {
+        return b"\x1b[13;2u".to_vec();
+    }
+    if pi
+        && key.modifiers == (Mod::CONTROL | Mod::SHIFT)
+        && let KeyCode::Char(ch) = key.code
+        && matches!(ch.to_ascii_lowercase(), 'g' | 'o' | 'z')
+    {
+        return format!("\x1b[{};6u", ch.to_ascii_lowercase() as u32).into_bytes();
+    }
     let shift = key.modifiers.contains(Mod::SHIFT);
     let alt = key.modifiers.contains(Mod::ALT);
     let ctrl = key.modifiers.contains(Mod::CONTROL);
@@ -76,6 +87,24 @@ pub fn shell_key(key: KeyEvent, application_cursor: bool) -> Vec<u8> {
         _ => return Vec::new(),
     }
     bytes
+}
+
+#[test]
+fn only_fullscreen_pi_gets_distinct_shift_shortcuts() {
+    for (code, modifiers, legacy, extended) in [
+        (KeyCode::Enter, Mod::NONE, "\r", "\x1b[13;2u"),
+        (KeyCode::Char('Z'), Mod::CONTROL, "\x1a", "\x1b[122;6u"),
+        (KeyCode::Char('g'), Mod::CONTROL, "\x07", "\x1b[103;6u"),
+        (KeyCode::Char('O'), Mod::CONTROL, "\x0f", "\x1b[111;6u"),
+    ] {
+        let shifted = KeyEvent::new(code, modifiers | Mod::SHIFT);
+        assert_eq!(shell_key(shifted, false, true), extended.as_bytes());
+        assert_eq!(shell_key(shifted, false, false), legacy.as_bytes());
+        assert_eq!(
+            shell_key(KeyEvent::new(code, modifiers), false, true),
+            legacy.as_bytes()
+        );
+    }
 }
 
 pub fn shell_mouse(

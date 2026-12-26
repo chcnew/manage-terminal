@@ -143,6 +143,40 @@ impl Drop for Tui {
 }
 
 #[test]
+#[ignore = "requires WSL and python3"]
+fn wsl_pi_modified_keys() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("keys.py"),
+        r#"
+import os, tty, termios
+old = termios.tcgetattr(0)
+try:
+    tty.setraw(0)
+    print('\033[?1049h\033]0;π - test\007keys-ready', flush=True)
+    data = b''
+    while not data.endswith(b'!'):
+        data += os.read(0, 128)
+    print('received:', repr(data), flush=True)
+    os.read(0, 1)
+finally:
+    termios.tcsetattr(0, termios.TCSANOW, old)
+    print('\033[?1049l', flush=True)
+"#,
+    )
+    .unwrap();
+    let mut tui = Tui::start(root.path(), Some("."));
+    tui.expect("PS ");
+    tui.send("& \"$env:SystemRoot\\System32\\wsl.exe\" -e python3 keys.py\r");
+    tui.expect("keys-ready");
+    // Win32 input records: Ctrl+Shift+Z, Shift+Enter, then legacy Ctrl+Z and Enter.
+    tui.send("\x1b[90;44;26;1;24;1_\x1b[90;44;26;0;24;1_");
+    tui.send("\x1b[13;28;13;1;16;1_\x1b[13;28;13;0;16;1_\x1a\r!");
+    tui.expect(r"received: b'\x1b[122;6u\x1b[13;2u\x1a\r!'");
+    tui.send("q");
+}
+
+#[test]
 fn nested_shell_does_not_advertise_windows_terminal() {
     let root = tempfile::tempdir().unwrap();
     let mut tui = Tui::start(root.path(), Some("."));

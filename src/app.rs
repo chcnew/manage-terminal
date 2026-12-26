@@ -686,10 +686,9 @@ impl App {
         mouse.column = mouse.column.clamp(body.x, body.right() - 1) - body.x;
         mouse.row = mouse.row.clamp(body.y, body.bottom() - 1) - body.y;
         let (bytes, mode, encoding, size, history, alternate, pi) =
-            session.mouse_screen(|screen, pi_title| {
+            session.input_screen(|screen, pi| {
                 use vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mode};
                 // ConPTY can consume Pi's tracking sequences while still accepting SGR input.
-                let pi = pi_title && screen.alternate_screen();
                 let (mode, encoding) = if pi && screen.mouse_protocol_mode() == Mode::None {
                     (Mode::AnyMotion, Encoding::Sgr)
                 } else {
@@ -1612,7 +1611,8 @@ impl App {
         {
             self.scroll_shell(key.code == KeyCode::PageUp, session::Scroll::Page);
         } else if let Some(session) = self.active() {
-            let bytes = shell_key(key, session.screen(|screen| screen.application_cursor()));
+            let bytes =
+                session.input_screen(|screen, pi| shell_key(key, screen.application_cursor(), pi));
             if let Err(error) = session.send(bytes) {
                 self.status = Some(format!("{error:#}"));
             }
