@@ -407,13 +407,14 @@ fn manual_directory_order_survives_open_and_restart() {
     )
     .unwrap();
     let mut tui = Tui::start(root.path(), None);
-    tui.expect(">   1 ");
-    tui.send("\x1b[1;2B");
-    tui.expect(">   2 ");
-    tui.send("\x1b[1;2A");
-    tui.expect(">   1 ");
-    tui.send("\x1b[1;2B");
-    tui.expect(">   2 ");
+    tui.expect(">   ↕");
+    tui.send("\x1b[1;2B"); // Move Alpha after Beta with the keyboard.
+    tui.send("\x1b[<0;6;3M\x1b[<32;6;2M\x1b[<0;6;2m");
+    tui.expect("已保存目录顺序");
+    tui.send("\x1b[<0;6;2M\x1b[<32;6;3M");
+    tui.expect("拖到同级目录");
+    tui.send("\x1b[<0;6;3m");
+    tui.expect("已保存目录顺序");
     tui.send("\r");
     tui.expect("Alpha>");
     tui.send("exit\r");
@@ -421,7 +422,7 @@ fn manual_directory_order_survives_open_and_restart() {
     tui.send("q");
     tui.exited();
     let mut restarted = Tui::start(root.path(), None);
-    restarted.expect(">   1 ");
+    restarted.expect(">   ↕");
     restarted.send("\r");
     restarted.expect("Beta>");
     restarted.send("exit\r");
@@ -453,7 +454,7 @@ fn opens_and_remembers_a_nested_terminal_under_its_project() {
     tui.exited();
 
     let mut restarted = Tui::start(root.path(), None);
-    restarted.expect("> + 1 ");
+    restarted.expect("> + ↕");
     restarted.send("\x1b[C\x1b[C");
     restarted.expect(r"packages\api");
     restarted.send("\x1b[3~");

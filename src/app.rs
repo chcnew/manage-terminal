@@ -187,6 +187,7 @@ enum Divider {
 pub struct App {
     sidebar_width: Option<u16>,
     divider: Divider,
+    dragged_directory: Option<PathBuf>,
     pub palette: Option<crate::themes::Palette>,
     store: History,
     last_directory_click: Option<(PathBuf, u16, Instant)>,
@@ -221,6 +222,7 @@ impl App {
             sidebar_hidden: false,
             sidebar_width: None,
             divider: Divider::Idle,
+            dragged_directory: None,
             selected: history
                 .paths
                 .iter()
@@ -448,6 +450,12 @@ impl App {
                 continue;
             }
             let input = event::read()?;
+            if self.dragged_directory.is_some() {
+                redraw = true;
+                if self.directory_drag(&input, area, &list) {
+                    continue;
+                }
+            }
             if let Event::Mouse(mouse) = input {
                 if !mouse_capture.paused && self.modal.is_none() {
                     let previous = self.divider;
@@ -857,7 +865,10 @@ impl App {
             && self.expandable(&path);
         self.selected = Some(Row::Directory(path.clone()));
         self.focus = Focus::History;
-        if toggle {
+        if ui::handle_hit(self, pane, &path, position.x) {
+            self.dragged_directory = Some(path);
+            self.status = Some("拖到同级目录后松开排序  Esc 取消".into());
+        } else if toggle {
             self.toggle_expanded(&path);
             self.status = None;
         } else if double_click {
@@ -867,6 +878,51 @@ impl App {
             self.last_directory_click = Some((path, mouse.row, now));
         }
         false
+    }
+
+    fn directory_drag(&mut self, input: &Event, area: Rect, list: &ListState) -> bool {
+        if matches!(input, Event::Key(key) if key.kind == KeyEventKind::Release) {
+            return true;
+        }
+        let source = self.dragged_directory.take().unwrap();
+        let consumed = match input {
+            Event::Mouse(mouse)
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+                ) =>
+            {
+                let target = self
+                    .layout(area)
+                    .history
+                    .and_then(|pane| {
+                        ui::history_hit(self, pane, list, Position::new(mouse.column, mouse.row))
+                    })
+                    .map(|row| row.path().clone())
+                    .filter(|path| {
+                        self.history.contains(path) && self.parent(path) == self.parent(&source)
+                    });
+                if mouse.kind == MouseEventKind::Drag(MouseButton::Left) {
+                    self.selected = Some(Row::Directory(target.unwrap_or_else(|| source.clone())));
+                    self.dragged_directory = Some(source);
+                    return true;
+                }
+                self.status = None;
+                if let Some(dest) = target
+                    && dest != source
+                    && self.update_history(&source, Change::MoveTo(dest))
+                {
+                    self.status = Some("已保存目录顺序".into());
+                }
+                true
+            }
+            _ => {
+                self.status = None;
+                matches!(input, Event::Key(key) if key.code == KeyCode::Esc)
+            }
+        };
+        self.selected = Some(Row::Directory(source));
+        consumed
     }
 
     fn extend_shell_selection(&mut self, mouse: MouseEvent) -> bool {

@@ -6,7 +6,7 @@ use std::{
 
 use ratatui::{
     Frame,
-    buffer::Buffer,
+    buffer::{Buffer, CellDiffOption},
     layout::{Position, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
@@ -24,6 +24,7 @@ const ERROR: Color = Color::LightYellow;
 pub(crate) const BUTTON: Color = Color::Black;
 const ACTIVE_ROW: Color = Color::Blue;
 const ROW_SELECTOR: &str = "> ";
+const DRAG_HANDLE: &str = "↕️";
 const FOLDER_ICON: &str = "📁 ";
 const OPEN_FOLDER_ICON: &str = "📂 ";
 const TERMINAL_ICON: &str = "💻 ";
@@ -240,7 +241,7 @@ impl PathTooltip {
                 <= history_path_width(
                     body,
                     &history_suffix(app, &path),
-                    number_width(&app.visible_rows()) + 1,
+                    directory_handle(app, &path).width(),
                 )
             || area.height < 6
         {
@@ -358,12 +359,20 @@ fn history_suffix(app: &App, path: &Path) -> String {
     }
 }
 
-fn number_width(rows: &[Row]) -> usize {
-    rows.iter()
-        .filter(|row| matches!(row, Row::Directory(_)))
-        .count()
-        .to_string()
-        .len()
+fn directory_handle(app: &App, path: &Path) -> &'static str {
+    if matches!(app.modal, Some(Modal::Search(_))) {
+        ""
+    } else if app.history.iter().any(|p| p == path) {
+        DRAG_HANDLE
+    } else {
+        "  "
+    }
+}
+
+pub fn handle_hit(app: &App, pane: Rect, path: &Path, column: u16) -> bool {
+    let start = pane_body(pane).x + ROW_SELECTOR.width() as u16 + directory_indent(app, path) + 2;
+    directory_handle(app, path) == DRAG_HANDLE
+        && (start..start + DRAG_HANDLE.width() as u16).contains(&column)
 }
 
 fn history_path_width(body: Rect, suffix: &str, prefix_width: usize) -> usize {
@@ -428,8 +437,6 @@ pub fn draw(
             };
             frame.render_widget(Paragraph::new(message).fg(SECONDARY), inner);
         } else {
-            let digits = number_width(&rows);
-            let mut number = 0;
             let items = lines.into_iter().map(|line| {
                 let Some(row) = line else {
                     return ListItem::new("");
@@ -460,19 +467,16 @@ pub fn draw(
                             .is_some_and(|(current, _)| current == path);
                         let suffix = history_suffix(app, path);
                         let indent = directory_indent(app, path);
-                        let (label, ordinal) = if indent > 0 {
-                            (
-                                path.strip_prefix(app.parent(path).unwrap()).unwrap_or(path),
-                                String::new(),
-                            )
+                        let handle = directory_handle(app, path);
+                        let label = if indent > 0 {
+                            path.strip_prefix(app.parent(path).unwrap()).unwrap_or(path)
                         } else {
-                            number += 1;
-                            (path.as_path(), format!("{number:>digits$} "))
+                            path.as_path()
                         };
                         let width = history_path_width(
                             inner,
                             &suffix,
-                            ordinal.width() + usize::from(indent),
+                            handle.width() + usize::from(indent),
                         );
                         let style = if active {
                             Style::default().fg(ACCENT).bold()
@@ -482,7 +486,7 @@ pub fn draw(
                         ListItem::new(Line::from(vec![
                             Span::raw(" ".repeat(indent.into())),
                             Span::styled(disclosure, Style::default().fg(ACCENT)),
-                            Span::styled(ordinal, Style::default().fg(SECONDARY)),
+                            Span::styled(handle, Style::default().fg(ACCENT)),
                             Span::raw(icon),
                             Span::styled(fit_path(&label.to_string_lossy(), width), style),
                             Span::styled(suffix, Style::default().fg(SECONDARY)),
@@ -709,7 +713,14 @@ fn draw_shell(frame: &mut Frame, app: &App, pane: Rect, label: String, tooltip_s
             .shell_selection
             .as_ref()
             .and_then(|selection| selection.cells(screen, area));
-        frame.render_widget(ShellScreen { screen, selection }, area);
+        frame.render_widget(
+            ShellScreen {
+                screen,
+                selection,
+                links: !tooltip_shown && app.modal.is_none(),
+            },
+            area,
+        );
         if focused
             && !tooltip_shown
             && app.modal.is_none()
@@ -726,6 +737,7 @@ fn draw_shell(frame: &mut Frame, app: &App, pane: Rect, label: String, tooltip_s
 
 struct ShellScreen<'a> {
     screen: &'a vt100::Screen,
+    links: bool,
     selection: Option<RangeInclusive<(u16, u16)>>,
 }
 
@@ -761,6 +773,111 @@ impl Widget for ShellScreen<'_> {
                 target.set_style(style);
             }
         }
+        if self.links {
+            link_wrapped_urls(self.screen, area, buffer);
+        }
+    }
+}
+
+// The outer terminal sees the pane borders as hard line breaks. Give each
+// visible fragment the same OSC 8 target, without changing the PTY contents.
+fn link_wrapped_urls(screen: &vt100::Screen, area: Rect, buffer: &mut Buffer) {
+    let web_address = |buffer: &Buffer, x: u16, y: u16| {
+        ["https://", "http://"].iter().any(|prefix| {
+            usize::from(area.right() - x) >= prefix.len()
+                && prefix
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| buffer[(x + i as u16, y)].symbol().as_bytes() == [b])
+        })
+    };
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let cell = &buffer[(x, y)];
+            if cell.symbol() != "h"
+                || cell.diff_option == CellDiffOption::Skip
+                || !web_address(buffer, x, y)
+            {
+                continue;
+            }
+            let mut url = String::new();
+            let mut parts = Vec::new();
+            let mut start = x;
+            for row in y..area.bottom() {
+                let mut end = start;
+                while end < area.right() {
+                    let ch = buffer[(end, row)].symbol();
+                    if ch.len() != 1
+                        || !ch.as_bytes()[0].is_ascii_graphic()
+                        || matches!(ch, "\"" | "<" | ">" | "\\")
+                    {
+                        break;
+                    }
+                    url.push_str(ch);
+                    end += 1;
+                }
+                if end == start {
+                    break;
+                }
+                // A manually wrapped continuation occupies a line by itself.
+                // Don't absorb an instruction such as “Ctrl+click to open”.
+                if row != y
+                    && start == x
+                    && start != area.x
+                    && (end..area.right()).any(|col| buffer[(col, row)].symbol() != " ")
+                {
+                    url.truncate(url.len() - usize::from(end - start));
+                    break;
+                }
+                parts.push((row, start, end));
+                if row + 1 == area.bottom() || url.len() > 8192 {
+                    break;
+                }
+                if end == area.right() && screen.row_wrapped(row - area.y) {
+                    start = area.x;
+                } else if x == area.x + 1
+                    && end == area.right() - 1
+                    && buffer[(area.x, row)].symbol() == " "
+                    && buffer[(end, row)].symbol() == " "
+                    && buffer[(area.x, row + 1)].symbol() == " "
+                    && buffer[(x, row + 1)].fg == buffer[(x, y)].fg
+                    && !web_address(buffer, x, row + 1)
+                {
+                    // TUI login dialogs explicitly wrap with one cell of padding.
+                    start = x;
+                } else {
+                    break;
+                }
+            }
+            if parts.len() < 2 || url.len() > 8192 {
+                continue;
+            }
+            for (row, left, right) in parts {
+                render_link(buffer, row, left, right, &url);
+            }
+        }
+    }
+}
+
+// Keep a styled run atomic so differential redraws never emit an opening
+// escape without its matching close (or vice versa).
+fn render_link(buffer: &mut Buffer, row: u16, mut left: u16, right: u16, url: &str) {
+    while left < right {
+        let mut end = left + 1;
+        while end < right && buffer[(end, row)].style() == buffer[(left, row)].style() {
+            end += 1;
+        }
+        let label: String = (left..end).map(|col| buffer[(col, row)].symbol()).collect();
+        let symbol = format!("\x1b]8;;{url}\x1b\\{label}\x1b]8;;\x1b\\");
+        buffer[(left, row)]
+            .set_symbol(&symbol)
+            .set_diff_option(CellDiffOption::ForcedWidth(
+                (end - left).try_into().unwrap(),
+            ));
+        for col in left + 1..end {
+            buffer[(col, row)].set_diff_option(CellDiffOption::Skip);
+        }
+        left = end;
     }
 }
 
@@ -1050,6 +1167,65 @@ fn fit(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_login_link_targets_the_full_url_on_every_row() {
+        use std::num::NonZeroU16;
+        let url = "https://example.test/login?next=https%3A%2F%2Flocalhost&state=abc&challenge=abc_0123-xyz";
+        let mut parser =
+            vt100::Parser::new(NonZeroU16::new(6).unwrap(), NonZeroU16::new(34).unwrap(), 0);
+        let mut input = String::from("\x1b[?1049h\x1b[33m");
+        for chunk in url.as_bytes().chunks(32) {
+            input.push_str(&format!(" {}\r\n", std::str::from_utf8(chunk).unwrap()));
+        }
+        input.push_str("\x1b[0m Ctrl+click to open");
+        parser.process(input.as_bytes());
+        let area = Rect::new(20, 1, 34, 6);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 8));
+        ShellScreen {
+            screen: parser.screen(),
+            selection: None,
+            links: true,
+        }
+        .render(area, &mut buffer);
+        use ratatui::backend::{Backend, CrosstermBackend};
+        let mut output = Vec::new();
+        CrosstermBackend::new(&mut output)
+            .draw(Buffer::empty(buffer.area).diff(&buffer).into_iter())
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        for chunk in url.as_bytes().chunks(32) {
+            let label = std::str::from_utf8(chunk).unwrap();
+            assert!(output.contains(&format!("\x1b]8;;{url}\x1b\\{label}\x1b]8;;\x1b\\")));
+        }
+        assert_eq!(buffer[(21, 4)].symbol(), "C");
+    }
+
+    #[test]
+    fn wrapped_login_link_preserves_selection_and_stops_at_hard_break() {
+        use std::num::NonZeroU16;
+        let url = "https://example.test/abc?x=1&y=2";
+        let mut parser =
+            vt100::Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(16).unwrap(), 0);
+        parser.process(format!("{url}\r\nnext-line").as_bytes());
+        let area = Rect::new(0, 0, 16, 4);
+        let mut buffer = Buffer::empty(area);
+        ShellScreen {
+            screen: parser.screen(),
+            selection: Some((0, 5)..=(1, 6)),
+            links: true,
+        }
+        .render(area, &mut buffer);
+        for pos in [(0, 0), (5, 0), (0, 1), (7, 1)] {
+            assert!(
+                buffer[pos]
+                    .symbol()
+                    .starts_with(&format!("\x1b]8;;{url}\x1b\\"))
+            );
+        }
+        assert!(buffer[(5, 0)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buffer[(0, 2)].symbol(), "n");
+    }
 
     #[test]
     fn sidebar_keeps_drive_first_folder_and_tail() {

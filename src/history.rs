@@ -38,6 +38,7 @@ pub enum Change {
     Remove,
     MoveUp,
     MoveDown,
+    MoveTo(PathBuf),
 }
 
 pub fn directory(path: &Path) -> Result<PathBuf> {
@@ -147,7 +148,7 @@ impl History {
                 paths.retain(|entry| entry != path);
                 parents.retain(|child, root| child != path && root != path);
             }
-            Change::MoveUp | Change::MoveDown => {
+            Change::MoveUp | Change::MoveDown | Change::MoveTo(_) => {
                 let siblings: Vec<_> = paths
                     .iter()
                     .enumerate()
@@ -158,15 +159,21 @@ impl History {
                     .iter()
                     .position(|&i| paths[i] == path)
                     .context("只能移动已保存的目录")?;
-                let target = if matches!(change, Change::MoveUp) {
-                    index.saturating_sub(1)
-                } else {
-                    (index + 1).min(siblings.len() - 1)
+                let target = match change {
+                    Change::MoveTo(dest) => siblings
+                        .iter()
+                        .position(|&i| paths[i] == dest)
+                        .context("只能在同级目录之间排序")?,
+                    Change::MoveUp => index.saturating_sub(1),
+                    _ => (index + 1).min(siblings.len() - 1),
                 };
                 if index == target {
                     return Ok(dirs);
                 }
-                paths.swap(siblings[index], siblings[target]);
+                let from = siblings[index];
+                let to = siblings[target];
+                let moved = paths.remove(from);
+                paths.insert(to, moved);
                 manual = true;
             }
         }
