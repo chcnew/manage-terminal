@@ -1165,15 +1165,17 @@ impl App {
             let session = Session::start(&path, body, true)?;
             let sessions = self.sessions.entry(path.clone()).or_default();
             sessions.push(session);
-            if sessions.len() > 1 {
-                self.expanded.insert(path.clone());
-            }
             sessions.len() - 1
         };
         if let Some(root) = self.parent(&path).cloned() {
             self.expanded.insert(root);
         }
-        self.selected = Some(Row::Directory(path.clone()));
+        self.selected = Some(if new {
+            self.expanded.insert(path.clone());
+            Row::Terminal(path.clone(), index)
+        } else {
+            Row::Directory(path.clone())
+        });
         self.current = Some((path, index));
         self.focus = Focus::Shell;
         Ok(())

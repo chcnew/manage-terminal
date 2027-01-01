@@ -882,6 +882,22 @@ fn double_click_opens_history_and_the_sidebar_toggle_keeps_live_sessions() {
 }
 
 #[test]
+fn new_terminal_in_collapsed_directory_is_revealed_and_selected() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("manage-terminal");
+    fs::create_dir(&store).unwrap();
+    fs::write(
+        store.join("history.json"),
+        serde_json::to_vec(&[root.path()]).unwrap(),
+    )
+    .unwrap();
+    let mut tui = Tui::start(root.path(), None);
+    tui.expect("Del 删除");
+    tui.send("n");
+    tui.expect(">       * 💻 终端 1");
+}
+
+#[test]
 fn expanded_tree_switches_and_renames_terminals_in_one_directory() {
     let root = tempfile::tempdir().unwrap();
     let mut tui = Tui::start(root.path(), Some("."));
@@ -895,6 +911,7 @@ fn expanded_tree_switches_and_renames_terminals_in_one_directory() {
     tui.send("n");
     tui.expect("运行中×2");
     tui.expect("Windows PowerShell 2/2");
+    tui.expect(">       * 💻 终端 2");
     tui.send("$memo = 'second-' + 'terminal'; $memo\r");
     tui.expect("second-terminal");
     tui.expect("📂");
